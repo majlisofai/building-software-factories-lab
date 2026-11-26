@@ -1,0 +1,45 @@
+# Factory pipeline: the same gates as `make gate`, as a required check on every pull request.
+# Protected: agents may not change files under .github/.
+name: factory
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: factory-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Local main branch for the diff base
+        run: git branch --force main origin/main
+
+      - name: Setup and CI gates
+        env:
+          FORGE_BRANCH: ${{ github.head_ref }}
+        run: make setup ci
+
+      - name: Comment gate report on the PR
+        if: always() && hashFiles('reports/ci.json') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          make --no-print-directory pr-report RUN=ci > pr-comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file pr-comment.md --edit-last \
+            || gh pr comment "${{ github.event.pull_request.number }}" --body-file pr-comment.md

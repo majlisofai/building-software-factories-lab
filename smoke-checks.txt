@@ -1,0 +1,11 @@
+# Host checks for this repo (no services, no Docker). Run with: make smoke
+python 3.11+ in venv :: .venv/bin/python -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+venv imports pytest ruff coverage :: .venv/bin/python -c 'import pytest, ruff, coverage'
+product package imports :: .venv/bin/python -c 'import rating.rate, rating.plans, rating.models'
+forge --help :: .venv/bin/python -m forge --help
+forge.toml loads :: .venv/bin/python -m forge gates
+generator output :: .venv/bin/python -m generator --seed 42 --days 3 --out data/usage && test -s data/usage/ground-truth.json && test -s data/usage/usage-2026-03-02.jsonl
+git repository on main :: git rev-parse --verify main
+git worktree support :: d=$(mktemp -d) && git worktree add -q --detach "$d/wt" HEAD && git worktree remove --force "$d/wt"
+AGENTS.md context pack :: .venv/bin/python -m forge context-check
+FEAT-101 spec lints :: .venv/bin/python -m forge spec-lint --spec FEAT-101

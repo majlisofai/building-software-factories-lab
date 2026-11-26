@@ -1,0 +1,4 @@
+# Host-side dependencies, pinned. Standard library everywhere else (tomllib, subprocess, json).
+pytest==8.3.4
+ruff==0.8.4
+coverage==7.6.10

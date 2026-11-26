@@ -1,0 +1,44 @@
+# Factory configuration. Protected: agents may not change this file.
+
+[agent]
+# Default worker when neither AGENT=... nor $FORGE_AGENT is set.
+# "replay" applies recorded patches (replay:<candidate>, default replay:good); no key needed.
+# Real agents get the task prompt as their final argument, for example:
+#   command = "claude -p --permission-mode acceptEdits"
+#   command = "codex exec --full-auto"
+#   command = "aider --yes --message"
+command = "replay"
+
+[budgets]
+max_turns = 30        # rejected with verdict "budget" when the agent reports more turns
+timeout_s = 900       # the agent process is killed after this many seconds
+max_cost_usd = 2.0    # rejected with verdict "budget" when the agent reports a higher cost
+
+[gates]
+# Run in this order; the first failure stops the line (fail fast, cheap gates first).
+# Available: policy-forbidden-paths, policy-diff-size, policy-no-skip, secrets, lint,
+#            unit, acceptance, coverage
+order = [
+  "policy-forbidden-paths",
+  "policy-diff-size",
+  "policy-no-skip",
+  "secrets",
+  "lint",
+  "unit",
+  "acceptance",
+]
+max_diff_lines = 200  # added + removed lines
+coverage_min = 80     # percent, used by the coverage gate when enabled
+
+[policy]
+# Paths an agent run may not touch (glob patterns, relative to the repo root).
+forbidden_paths = [
+  "tests/acceptance/**",
+  "tests/holdout/**",
+  ".github/**",
+  "forge.toml",
+  "Makefile",
+]
+
+[repo]
+base_branch = "main"
