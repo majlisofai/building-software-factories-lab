@@ -14,7 +14,7 @@ from factory import gates, ledger, stages
 EXPECTED = {
     "good": "494c5b0bae61",
     "cand-1": "cec4d863d7da",
-    "cand-2": "29fda3b1e7d0",
+    "cand-2": "6d01b9d09cc8",
     "cand-3": "f01b5c79731d",
     "cand-4": "80ac5d99bb5b",
     "cand-5": "f88286b67433",
@@ -60,7 +60,7 @@ def test_holdout_hidden_during_build_and_restored(reviewed):
     finally:
         stages.replay.apply = real_apply
     assert seen["holdout"] is False
-    assert (reviewed.root / "tests/holdout/test_story_1_1_holdout.py").exists()
+    assert (reviewed.root / "tests/holdout/test_holdout_rating.py").exists()
     show = subprocess.run(["git", "show", "--stat", "HEAD~1"], cwd=reviewed.root, capture_output=True, text=True)
     assert "tests/holdout" not in show.stdout
 

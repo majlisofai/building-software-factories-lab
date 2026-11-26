@@ -745,9 +745,8 @@ def mr_description(job: Job, shots: list[tuple[dict, str]]) -> str:
     review_rec = ledger.last(records, "review", "pass")
     if job.replay:
         rec = replay.manifest(job.cfg)["recording"]
-        mode = (f"replay of the {rec.get('provenance', 'unknown')} run recorded as {job.cfg.scenario}"
-                + (f" on {rec['recorded']}" if rec.get("recorded") else "")
-                + (f" with {', '.join(rec['models'])}" if rec.get("models") else ""))
+        mode = f"replay of recording {job.cfg.scenario} ({rec.get('provenance', 'unknown')}" + (
+            f": {rec['summary']})" if rec.get("summary") else ")")
     else:
         mode = "claude -p on OpenRouter: " + ", ".join(sorted({m for r in records for m in r.get("models", [])}))
     parts = [

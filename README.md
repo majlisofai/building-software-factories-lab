@@ -22,10 +22,11 @@ and reports progress as comments on the issue.
 The product is the Nimbus Mobile **usage-rating service** (a fictional operator), built greenfield:
 `product/` starts empty except a small web skeleton that the agents fill.
 
-> **Recordings are placeholders.** The replay recording in `recordings/NIM-1/` is **hand-made** in
-> the format of the real stages (`provenance = "placeholder"` in its `manifest.toml`); it is not the
-> output of a real agent run yet. Replay mode runs the whole pipeline with it. To replace it with a
-> real run, see [Recordings](#recordings).
+> **Recording: part real, part placeholder.** `recordings/NIM-1/` holds real agent output
+> (`z-ai/glm-5.3` on OpenRouter; the intake on a laptop, the rest in GitLab CI) for intake, specs, acceptance tests, architecture,
+> and the plans of stories 1.1–2.2. Plans 3.1–3.2, the plan review, the build, and the code review
+> are **hand-written placeholders**: the real run stopped at plan 3.1 because the model credit ran out.
+> `manifest.toml` gives the provenance per stage and file, and the merge request description says it.
 
 ## Quick start (no GitLab, no key)
 
@@ -70,7 +71,7 @@ branch without pushing. On the class GitLab, the same stages run as CI jobs.
 | `ci/Dockerfile` | CI image: Python 3.12, uv, Node 22, Claude Code, Playwright Chromium |
 | `local-gitlab/` | Optional GitLab CE + runner in Docker, for practice and validation |
 | `adlc.toml` | Factory configuration: models, gates, protected paths, evidence pages, replay |
-| `recordings/NIM-1/` | Replay recording (placeholder, see above) |
+| `recordings/NIM-1/` | Replay recording (real up to plan 2.2, then placeholders; see above) |
 | `tests/unit/` | Product and generator unit tests (the `unit` gate runs these) |
 | `tests/factory/` | The factory's own tests: fake GitLab API, no network, no agent |
 | `tests/acceptance/` | Written by the specs job, then frozen (protected) |
@@ -263,22 +264,24 @@ Jobs reach GitLab as `http://gitlab:8929` (the compose network); your browser us
 
 ## Recordings
 
-`recordings/NIM-1/` holds one recorded run of scenario NIM-1: intake questions and answers,
-`intent.md`, `specs.md` with acceptance tests, `architecture.md` and per-story plans, the plan
-review, build patches per story (`good`, and `cand-1` … `cand-7` for story 1.1), and the code review.
+`recordings/NIM-1/` holds one recorded run of scenario NIM-1. Its `manifest.toml` lists, per stage,
+the provenance, the files, and for real stages the model, CI job, duration, turns, and cost.
 
-`recordings/NIM-1-real/` holds **real** agent output for intake and specs (Mary's interview turns,
-her draft and the requester's reviewed `intent.md`, John and Sofia's PRD, ticket tree, and
-`specs.md`), recorded with `z-ai/glm-5.3` on OpenRouter. It is reading material; replay does not use it.
+| Part | Provenance |
+|---|---|
+| `intake/`: Mary's 9 questions and the requester's answers, her draft `intent-draft.md`, the reviewed `intent.md` | real (`z-ai/glm-5.3`, `claude -p --resume`) |
+| `specs/specs.md`, `specs/files/_bmad-output/` (John's PRD, Sofia's initiative and ticket tree), `specs/files/tests/acceptance/` | real (specs job in GitLab CI, 27 min, $1.07) |
+| `plan/architecture.md`, `plan/plans/1.1.md` … `2.2.md` | real (plan job in GitLab CI, 29 min, $1.71, stopped at 3.1) |
+| `plan/plans/3.1.md`, `3.2.md`, `review/` (round 1 `revise`, re-planned `plans-1/`, round 2 `approve`), `build/` (`good` per story, `cand-1` … `cand-7` for story 1.1), `mr/code-review.md` | hand-written placeholder |
+| `real/ledger.jsonl` | the real run's ledger (pickup, specs, the failed plan job) |
 
-**Provenance: placeholder.** These files are hand-made to the exact format of the real stages:
-the real run so far covers only intake and specs. `manifest.toml` says so for
-every stage, and the MR description names the provenance. To record a real run: set
-`OPENROUTER_API_KEY` and `ADLC_AGENT=claude`, run the pipeline for an issue made from
-`recordings/NIM-1/intake/intent.md`, then copy the issue branch's `adlc/<iid>/` artefacts, the
-acceptance tests, and each story's build commit (`git format-patch`, header
-`adlc-replay-status: built`) into the recording and set `provenance = "real"` with the model and
-cost per stage.
+The placeholder build is a hand-written product that implements the real `architecture.md` and passes
+the real acceptance tests and the holdout tests. Every placeholder file says so in its first line or
+patch header. To record a complete real run: set `OPENROUTER_API_KEY` and `ADLC_AGENT=claude`, run
+the pipeline for an issue made from `recordings/NIM-1/intake/intent.md`, copy the issue branch's
+`adlc/<iid>/` artefacts, the acceptance tests and `_bmad-output/`, and each story's build diff
+(ledger `base..head`, without `adlc/` and `_bmad-output/`, header `adlc-replay-status: built`) into
+the recording, and update the manifest.
 
 ## Troubleshooting
 

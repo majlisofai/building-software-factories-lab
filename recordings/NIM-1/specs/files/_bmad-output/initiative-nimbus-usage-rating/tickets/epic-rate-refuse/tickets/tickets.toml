@@ -1,0 +1,24 @@
+# Epic 1 (rate-refuse): every planned story, in build order.
+# Table order is build order. `id` is permanent, never reused.
+
+[[entry]]
+id = 1 # story 1.1 — the tracer bullet
+type = "story"
+title = "Rate every event or refuse it, with the refusal report"
+description = "Loads the sample feed, rates each event in started_at order against its subscriber's plan and monthly allowance (in-bundle usage charges 0 cents), refuses the four malformed kinds with exactly one reason each, and reports refusal counts per reason plus the refused event ids. Stands up the product package: event loading, plan sheet, allowance tracking per UTC month, refusal, report."
+verify = "Run over the seed-42 feed (15061 events): rated + refused = 15061 with refused = 299 (149 duplicate_event_id, 75 unknown_plan, 75 negative_quantity); the 75 late events are rated, not refused, each against the allowance at its real time; an in-bundle data session of an S subscriber charges 0 cents."
+covers = ["R1", "R2"]
+after = [] # the tracer: nothing before it
+hitl = false
+risk = "high" # first story, touches every layer of the epic
+
+[[entry]]
+id = 2 # story 1.2
+type = "story"
+title = "Charge out-of-bundle usage at the plan sheet's prices"
+description = "Data above the monthly allowance charges at S/M €0.02/MB and L €0.01/MB (UNL home data never); voice above allowance charges per started second, pro rata of the per-minute price (S €0.20, M €0.15, L/UNL €0.10); SMS charges per event above allowance (S €0.10, M €0.08, L/UNL €0.05); every individual charge is rounded half up to whole cents."
+verify = "An M subscriber with 10 GB (10240 MB) used and then a 300 MB session charges exactly 300 × 2 = 600 cents for that session; an L subscriber's data above allowance charges 1 cent per MB; a voice event 9000 s above the M allowance charges 9000 × 0.25 = 2250 cents; an SMS above the M allowance charges 8 cents."
+covers = ["R3"]
+after = [1] # 1.1's rating engine, allowances and refusal report
+hitl = false
+risk = "medium"

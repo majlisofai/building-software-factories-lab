@@ -1,95 +1,55 @@
 adlc-replay-status: built
-diff --git a/product/alerts.py b/product/alerts.py
-new file mode 100644
-index 0000000..1166e83
---- /dev/null
-+++ b/product/alerts.py
-@@ -0,0 +1,46 @@
-+"""Allowance alerts: home data reaching 80% and 100% of the monthly allowance.
-+
-+One ALLOWANCE_80 and one ALLOWANCE_100 per subscriber per UTC month at most, raised at the
-+started_at of the charge that crosses the threshold (one charge can cross both). Unlimited data
-+plans never alert. Roaming data does not use the allowance, so it never alerts.
-+"""
-+
-+from __future__ import annotations
-+
-+from collections.abc import Iterable
-+from dataclasses import dataclass
-+from datetime import datetime
-+from decimal import Decimal
-+
-+from product.models import RatedCharge
-+from product.plans import HOME_COUNTRY, PLANS
-+
-+THRESHOLDS = ((Decimal("0.8"), "ALLOWANCE_80"), (Decimal(1), "ALLOWANCE_100"))
-+
-+
-+@dataclass(frozen=True)
-+class Alert:
-+    subscriber: str
-+    kind: str
-+    at: datetime
-+    detail: str = ""
-+
-+
-+def allowance_alerts(charges: Iterable[RatedCharge]) -> list[Alert]:
-+    used: dict[tuple[str, str], Decimal] = {}
-+    alerts = []
-+    home_data = (c for c in charges if c.type == "data" and c.country == HOME_COUNTRY and c.plan in PLANS)
-+    for charge in sorted(home_data, key=lambda c: c.started_at):
-+        allowance = PLANS[charge.plan].allowance("data")
+adlc-replay-source: hand-written placeholder (the real run stopped before build)
+
+diff --git a/product/rating.py b/product/rating.py
+index 411dd55..5e0ef18 100644
+--- a/product/rating.py
++++ b/product/rating.py
+@@ -129,7 +129,7 @@ class _Walk:
+         before = self.used.get(key, Fraction(0))
+         after = self.used[key] = before + qty
+         allowance = p.allowance(type_)
+-        if allowance is None or type_ != "data":
 +        if allowance is None:
-+            continue
-+        month = charge.started_at.strftime("%Y-%m")
-+        key = (charge.subscriber, month)
-+        before = used.get(key, Decimal(0))
-+        used[key] = before + Decimal(str(charge.quantity))
-+        for share, kind in THRESHOLDS:
-+            limit = allowance * share
-+            if before < limit <= used[key]:
-+                alerts.append(Alert(charge.subscriber, kind, charge.started_at,
-+                                    f"{month}: {used[key]:.0f} of {allowance} MB home data"))
-+    return sorted(alerts, key=lambda a: a.at)
-diff --git a/tests/unit/test_alerts.py b/tests/unit/test_alerts.py
-new file mode 100644
-index 0000000..3fc9f03
---- /dev/null
-+++ b/tests/unit/test_alerts.py
-@@ -0,0 +1,36 @@
-+from datetime import datetime, timezone
-+
-+from product.alerts import allowance_alerts
-+from product.models import RatedCharge
+             return 0
+         over = max(Fraction(0), after - max(before, Fraction(allowance)))
+         return _round_half_up(over * p.price(type_))
+diff --git a/tests/unit/test_rating.py b/tests/unit/test_rating.py
+index e71c4eb..7c7e90e 100644
+--- a/tests/unit/test_rating.py
++++ b/tests/unit/test_rating.py
+@@ -77,3 +77,34 @@ def test_an_empty_directory_rates_nothing(tmp_path):
+     result = rate_feed(tmp_path)
+     assert result.rated == [] and result.alerts == []
+     assert result.refusals.counts == dict.fromkeys(REASONS, 0) and result.refusals.total == 0
 +
 +
-+def ch(event_id, mb, day=2, hour=10, plan="S", country="NL", sub="sub_aaaa000001", month=3):
-+    at = datetime(2026, month, day, hour, tzinfo=timezone.utc)
-+    return RatedCharge(event_id, sub, plan, "data", at, country, mb, 0)
++@pytest.mark.parametrize(("plan", "seconds", "cents"), [
++    ("S", 6000 + 300, 100), ("M", 18000 + 9000, 2250), ("L", 60000 + 600, 100), ("UNL", 180000 + 600, 100),
++    ("M", 18000 + 2, 1), ("L", 60000 + 2, 0), ("L", 60000 + 3, 1),
++])
++def test_voice_above_the_allowance_per_started_second(plan, seconds, cents):
++    assert charges(rate_events([ev("v", float(seconds), "voice", plan)])) == {"v": cents}
 +
 +
-+def kinds(alerts):
-+    return [(a.subscriber, a.kind, a.at.day) for a in alerts]
++@pytest.mark.parametrize(("plan", "allowance", "cents"), [
++    ("S", 100, 10), ("M", 500, 8), ("L", 1000, 5), ("UNL", 5000, 5)])
++def test_sms_above_the_allowance(plan, allowance, cents):
++    events = [ev(f"s{i:04d}", 1.0, "sms", plan) for i in range(allowance + 2)]
++    result = charges(rate_events(events))
++    assert result[f"s{allowance - 1:04d}"] == 0 and result[f"s{allowance:04d}"] == cents
++    assert sum(result.values()) == 2 * cents
 +
 +
-+def test_80_then_100():
-+    alerts = allowance_alerts([ch("a", 1700.0, day=2), ch("b", 400.0, day=3)])
-+    assert kinds(alerts) == [("sub_aaaa000001", "ALLOWANCE_80", 2), ("sub_aaaa000001", "ALLOWANCE_100", 3)]
++def test_each_voice_charge_rounds_on_its_own():
++    events = [ev("first", 60003.0, "voice", "L"), ev("second", 60003.0, "voice", "L", at="2026-03-02T11:00:00Z")]
++    assert charges(rate_events(events)) == {"first": 1, "second": 10001}
 +
 +
-+def test_both_in_one_event():
-+    assert [a.kind for a in allowance_alerts([ch("a", 3000.0)])] == ["ALLOWANCE_80", "ALLOWANCE_100"]
-+
-+
-+def test_once_per_month():
-+    alerts = allowance_alerts([ch("a", 3000.0, day=2), ch("b", 10.0, day=3), ch("c", 3000.0, day=2, month=4)])
-+    assert [a.kind for a in alerts] == ["ALLOWANCE_80", "ALLOWANCE_100"] * 2
-+
-+
-+def test_unl_and_roaming_never_alert():
-+    assert allowance_alerts([ch("a", 900_000.0, plan="UNL"), ch("b", 5000.0, country="DE")]) == []
-+
-+
-+def test_sorted_by_time_across_subscribers():
-+    alerts = allowance_alerts([ch("a", 3000.0, hour=12), ch("b", 3000.0, hour=9, sub="sub_bbbb000002")])
-+    assert [a.subscriber for a in alerts] == ["sub_bbbb000002"] * 2 + ["sub_aaaa000001"] * 2
++def test_voice_and_sms_allowances_reset_each_utc_month():
++    events = [ev("v-mar", 6060.0, "voice", at="2026-03-31T12:00:00Z"),
++              ev("v-apr", 60.0, "voice", at="2026-04-01T12:00:00Z")]
++    events += [ev(f"s{i:03d}", 1.0, "sms", at="2026-03-31T13:00:00Z") for i in range(101)]
++    events += [ev("s-apr", 1.0, "sms", at="2026-04-01T13:00:00Z")]
++    result = charges(rate_events(events))
++    assert (result["v-mar"], result["v-apr"], result["s100"], result["s-apr"]) == (20, 0, 10, 0)

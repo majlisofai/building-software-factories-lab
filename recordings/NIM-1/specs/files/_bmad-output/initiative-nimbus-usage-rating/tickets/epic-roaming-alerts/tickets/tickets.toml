@@ -1,0 +1,24 @@
+# Epic 2 (roaming-alerts): every planned story, in build order.
+# Table order is build order. `id` is permanent, never reused.
+
+[[entry]]
+id = 1 # story 2.1
+type = "story"
+title = "Cap roaming data at 500 cents per day, with the ROAMING_CAP alert"
+description = "Roaming data (country other than NL) charges €0.25/MB, never against the bundle allowance, capped at exactly 500 cents per subscriber token per UTC day: the session that crosses the cap pays only what is left, later roaming data that day charges 0 cents, nothing is refunded later. A ROAMING_CAP alert is recorded once per subscriber per UTC day when the cap is reached, with the subscriber, kind, and crossing time."
+verify = "sub_eb75b27455 (M) roaming 336 MB on 2026-03-02, 1860 MB on 2026-03-03, and 21 MB on 2026-03-04: each day charges exactly 500 cents with one ROAMING_CAP alert per day; a small roaming session (under 20 MB) charges its MB × 25 cents rounded half up, and a subscriber under the cap gets no alert."
+covers = ["R4", "R5"]
+after = ["1.2"] # epic 1's charging and rounding
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 2 # story 2.2
+type = "story"
+title = "Record the 80% and 100% home allowance alerts"
+description = "ALLOWANCE_80 and ALLOWANCE_100 are recorded once per subscriber per UTC month at the first event crossing 80% / 100% of the home data allowance — both at that session's time if one session jumps past both — each with the subscriber, kind, and crossing time; home data only, never roaming, never UNL, and never twice in one month."
+verify = "sub_8b2e326567 (S, 2043 MB of a 2048 MB allowance) has exactly one ALLOWANCE_80 alert and no ALLOWANCE_100; sub_576c307511 (S, 2930 MB home) has an ALLOWANCE_100 alert; a UNL subscriber has no allowance alert; a session that jumps past both thresholds records both alerts at its time."
+covers = ["R5"]
+after = [1] # 2.1's alert records
+hitl = false
+risk = "medium"

@@ -43,7 +43,7 @@ def test_pipeline_end_to_end_and_approval(factory, monkeypatch):
     assert all(r["look_for"] for r in rows)
     stages_run = [r["stage"] for r in ledger.read(root, iid)]
     assert stages_run[:4] == ["pickup", "specs", "plan", "review"]
-    assert stages_run.count("build") == 5 and stages_run[-3:] == ["test", "evidence", "mr"]
+    assert stages_run.count("build") == 6 and stages_run[-3:] == ["test", "evidence", "mr"]
     issue = store.issue(iid)
     assert LABEL("in-review") in issue["labels"] and LABEL("in-progress") not in issue["labels"]
     mr = store.data["mrs"][0]
@@ -62,7 +62,7 @@ def test_pipeline_end_to_end_and_approval(factory, monkeypatch):
     issue = store.issue(iid)
     assert LABEL("done") in issue["labels"] and issue["state"] == "closed"
     m = metrics.compute([issue], {iid: store.mr(mr["iid"])}, {iid: ledger.read(root, iid)})
-    assert m["merged"] == 1 and m["stages"]["build"]["built"] == 5 and m["cost_total"] == 0.0
+    assert m["merged"] == 1 and m["stages"]["build"]["built"] == 6 and m["cost_total"] == 0.0
     assert "Lead time issue → merge" in metrics.render(m)
 
 
@@ -107,8 +107,9 @@ def test_review_revise_loops_then_fails(factory, monkeypatch):
     job = factory.job(issue["iid"], started["branch"])
     stages.specs(job)
     stages.plan(job)
-    rec = factory.root / "recordings/NIM-1/review/review.md"
-    rec.write_text(rec.read_text().replace("Verdict: approve", "Verdict: revise"))
+    for name in ("review-2.md", "review.md"):  # loop 1 is recorded as revise; every later loop says revise too
+        rec = factory.root / f"recordings/NIM-1/review/{name}"
+        rec.write_text(rec.read_text().replace("Verdict: approve", "Verdict: revise"))
     with pytest.raises(stages.StageFailed, match="revise after 2 revise loop"):
         stages.review(job)
     last = ledger.read(factory.root, issue["iid"])[-1]
@@ -121,7 +122,7 @@ def test_specs_lint_failure_stops_the_line(factory):
     started = stages.pickup(factory.cfg, factory.gl, None, start_pipeline=False)
     job = factory.job(issue["iid"], started["branch"])
     rec = factory.root / "recordings/NIM-1/specs/specs.md"
-    rec.write_text(rec.read_text().replace("- covers: R5", "- covers: R99"))
+    rec.write_text(rec.read_text().replace("- covers: R4", "- covers: R99"))
     with pytest.raises(stages.StageFailed, match="specs lint"):
         stages.specs(job)
     assert json.loads((factory.root / f"adlc/{issue['iid']}/ledger.jsonl").read_text().splitlines()[-1])[
@@ -178,7 +179,7 @@ def test_metrics_collect_every_run_of_an_issue(factory, monkeypatch):
     started = stages.pickup(factory.cfg, factory.gl, None, start_pipeline=False)
     assert started["branch"].endswith("-r2")
     rec = factory.root / "recordings/NIM-1/specs/specs.md"
-    rec.write_text(rec.read_text().replace("- covers: R5", "- covers: R99"))
+    rec.write_text(rec.read_text().replace("- covers: R4", "- covers: R99"))
     with pytest.raises(stages.StageFailed):
         stages.specs(factory.job(iid, started["branch"]))
     subprocess.run(["git", "checkout", "-q", "-f", "main"], cwd=factory.root, check=True)

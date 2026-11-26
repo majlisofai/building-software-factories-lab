@@ -1,95 +1,73 @@
 adlc-replay-status: built
-diff --git a/product/bill.py b/product/bill.py
-new file mode 100644
-index 0000000..d963f78
---- /dev/null
-+++ b/product/bill.py
-@@ -0,0 +1,46 @@
-+"""Monthly bill per subscriber with a masked subscriber token.
+adlc-replay-source: hand-written placeholder (the real run stopped before build)
+
+diff --git a/product/rating.py b/product/rating.py
+index a884be2..52d76cb 100644
+--- a/product/rating.py
++++ b/product/rating.py
+@@ -21,6 +21,7 @@ from product.plans import PLANS, ROAMING_DAILY_CAP_CENTS, ROAMING_PER_MB_CENTS,
+ REASONS = ("duplicate_event_id", "unknown_plan", "unknown_event_type", "negative_quantity")
+ TYPES = ("data", "voice", "sms")
+ HOME = "NL"
++ALLOWANCE_LEVELS = (("ALLOWANCE_80", Fraction(4, 5)), ("ALLOWANCE_100", Fraction(1)))  # of home data
+ 
+ 
+ @dataclass(frozen=True)
+@@ -122,6 +123,7 @@ class _Walk:
+     def __init__(self) -> None:
+         self.used: dict[tuple[str, str, str], Fraction] = {}  # (subscriber, YYYY-MM, type) -> quantity
+         self.roamed: dict[tuple[str, date], int] = {}  # (subscriber, UTC day) -> roaming cents charged
++        self.alerted: set[tuple[str, str, str]] = set()  # (subscriber, YYYY-MM, kind) already recorded
+         self.alerts: list[Alert] = []
+ 
+     def rate(self, at: datetime, e: dict[str, Any]) -> RatedEvent:
+@@ -150,9 +152,19 @@ class _Walk:
+         allowance = p.allowance(type_)
+         if allowance is None:
+             return 0
++        if type_ == "data":
++            self._allowance_alerts(sub, key[1], at, after, Fraction(allowance))
+         over = max(Fraction(0), after - max(before, Fraction(allowance)))
+         return _round_half_up(over * p.price(type_))
+ 
++    def _allowance_alerts(self, sub: str, month: str, at: datetime, used: Fraction, allowance: Fraction) -> None:
++        """Each level once per subscriber per UTC month, at the session that first reaches it (inclusive)."""
++        for kind, share in ALLOWANCE_LEVELS:
++            flag = (sub, month, kind)
++            if used >= allowance * share and flag not in self.alerted:
++                self.alerted.add(flag)
++                self.alerts.append(Alert(sub, kind, at))
 +
-+    export_bills(monthly_bills(charges, "2026-03"))
-+
-+The raw token never appears in a Bill or in the export: only `mask(token)` does.
-+"""
-+
-+from __future__ import annotations
-+
-+import json
-+from collections.abc import Iterable
-+from dataclasses import asdict, dataclass
-+
-+from product.models import RatedCharge
-+from product.plans import EVENT_TYPES, HOME_COUNTRY
-+
-+
-+def mask(token: str) -> str:
-+    """sub_1a2b3c4d5e -> sub_******4d5e: keep the sub_ prefix and the last 4 characters."""
-+    return "sub_" + "*" * max(len(token) - 8, 0) + token[-4:]
-+
-+
-+@dataclass(frozen=True)
-+class Bill:
-+    subscriber_masked: str
-+    month: str
-+    lines: dict[str, int]
-+    roaming_cents: int
-+    total_cents: int
-+
-+
-+def monthly_bills(charges: Iterable[RatedCharge], month: str) -> list[Bill]:
-+    per_sub: dict[str, list[RatedCharge]] = {}
-+    for charge in charges:
-+        if charge.started_at.strftime("%Y-%m") == month:
-+            per_sub.setdefault(charge.subscriber, []).append(charge)
-+    bills = []
-+    for token, own in per_sub.items():
-+        lines = {t: sum(c.amount_cents for c in own if c.type == t) for t in EVENT_TYPES}
-+        roaming = sum(c.amount_cents for c in own if c.country != HOME_COUNTRY)
-+        bills.append(Bill(mask(token), month, lines, roaming, sum(lines.values())))
-+    return sorted(bills, key=lambda b: b.subscriber_masked)
-+
-+
-+def export_bills(bills: Iterable[Bill]) -> str:
-+    return json.dumps([asdict(b) for b in bills], indent=2, sort_keys=True)
-diff --git a/tests/unit/test_bill.py b/tests/unit/test_bill.py
-new file mode 100644
-index 0000000..25e6ad9
---- /dev/null
-+++ b/tests/unit/test_bill.py
-@@ -0,0 +1,36 @@
-+import json
-+from datetime import datetime, timezone
-+
-+from product.bill import export_bills, mask, monthly_bills
-+from product.models import RatedCharge
-+
-+TOKEN = "sub_1a2b3c4d5e"
+ 
+ def _month(at: datetime) -> str:
+     """The UTC calendar month of `at`, as YYYY-MM."""
+diff --git a/tests/unit/test_rating.py b/tests/unit/test_rating.py
+index 74f0fad..58c897a 100644
+--- a/tests/unit/test_rating.py
++++ b/tests/unit/test_rating.py
+@@ -144,3 +144,25 @@ def test_voice_and_sms_abroad_draw_the_home_allowances():
+     result = rate_events(events)
+     assert charges(result) == {"call": 20, "text": 0} and caps(result) == []
+     assert not any(r.roaming for r in result.rated)
 +
 +
-+def ch(event_id, type_, cents, month=3, country="NL", sub=TOKEN):
-+    at = datetime(2026, month, 2, 10, tzinfo=timezone.utc)
-+    return RatedCharge(event_id, sub, "S", type_, at, country, 1.0, cents)
++def allowance_alerts(result):
++    return [(a.kind, a.at.isoformat()[:16]) for a in result.alerts if a.kind.startswith("ALLOWANCE")]
 +
 +
-+def test_mask():
-+    assert mask(TOKEN) == "sub_******4d5e"
++def test_80_percent_is_inclusive_and_recorded_once_per_month():
++    events = [ev("a", 1638.4), ev("b", 100.0, at="2026-03-03T10:00:00Z"), ev("c", 1700.0, at="2026-04-02T10:00:00Z")]
++    assert allowance_alerts(rate_events(events)) == [("ALLOWANCE_80", "2026-03-02T10:00"),
++                                                     ("ALLOWANCE_80", "2026-04-02T10:00")]
++    assert allowance_alerts(rate_events([ev("a", 1638.39)])) == []
 +
 +
-+def test_lines_roaming_and_total():
-+    charges = [ch("a", "data", 100), ch("b", "data", 250, country="DE"), ch("c", "voice", 7),
-+               ch("d", "sms", 10), ch("e", "data", 999, month=4)]
-+    [bill] = monthly_bills(charges, "2026-03")
-+    assert bill.lines == {"data": 350, "voice": 7, "sms": 10}
-+    assert (bill.roaming_cents, bill.total_cents, bill.month) == (250, 367, "2026-03")
++def test_one_session_past_both_levels_records_both_at_its_time():
++    result = rate_events([ev("warm", 100.0), ev("jump", 2048.0, at="2026-03-02T12:30:00Z")])
++    assert allowance_alerts(result) == [("ALLOWANCE_80", "2026-03-02T12:30"), ("ALLOWANCE_100", "2026-03-02T12:30")]
 +
 +
-+def test_sorted_by_masked_token():
-+    bills = monthly_bills([ch("a", "sms", 1, sub="sub_ffff00000b"), ch("b", "sms", 1, sub="sub_ffff00000a")],
-+                          "2026-03")
-+    assert [b.subscriber_masked for b in bills] == ["sub_******000a", "sub_******000b"]
-+
-+
-+def test_export_has_no_raw_token():
-+    out = export_bills(monthly_bills([ch("a", "data", 100)], "2026-03"))
-+    assert TOKEN not in out
-+    assert json.loads(out)[0]["subscriber_masked"] == "sub_******4d5e"
++def test_no_allowance_alert_for_unl_roaming_voice_or_sms():
++    events = [ev("u", 99999.0, plan="UNL"), ev("r", 2048.0, country="FR", sub="r"),
++              ev("v", 6000.0, "voice", sub="v"), *[ev(f"s{i}", 1.0, "sms", sub="s") for i in range(100)]]
++    assert allowance_alerts(rate_events(events)) == []

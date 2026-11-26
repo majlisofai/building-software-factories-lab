@@ -1,2 +1,3 @@
 adlc-replay-status: blocked
-adlc-replay-reason: intent gap: a voice call that starts at 23:59 UTC on the last day of a month and runs past midnight — does it use the old month's allowance in full, or is it split at midnight across both months?
+adlc-replay-source: hand-written placeholder (the real run stopped before build)
+adlc-replay-reason: intent gap: one subscriber token appears with two different valid plans in the same UTC month (S on some events, M on later ones) — does each event draw the allowance of the plan it carries, or does the month use one plan (the first, the last, or the larger)? The specs and the plan sheet do not say.

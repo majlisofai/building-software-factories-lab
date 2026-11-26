@@ -1,0 +1,25 @@
+# Initiative: Nimbus Mobile usage-rating service — epics in build order.
+# Table order is build order. `id` is permanent, never reused.
+
+[[epic]]
+id = 1
+slug = "epic-rate-refuse" # the epic's folder, inside this tickets/ folder
+title = "Every event rated or refused"
+description = "The whole sample feed comes out rated against its subscriber's plan or refused with exactly one of four reasons, in started_at order, with the refusal report; out-of-bundle usage charges at the plan sheet's prices, rounded half up."
+covers = ["R1", "R2", "R3"]
+
+[[epic]]
+id = 2
+slug = "epic-roaming-alerts"
+title = "Roaming capped, alerts recorded"
+description = "Roaming data charges at €0.25/MB capped at exactly 500 cents per subscriber token per UTC day, with the ROAMING_CAP alert, and the 80%/100% home data allowance alerts are recorded once per subscriber per UTC month."
+covers = ["R4", "R5"]
+after = [{ epic = 1, needs = "the rating of every event in started_at order against the plan and its allowances" }]
+
+[[epic]]
+id = 3
+slug = "epic-bills-web"
+title = "Bills and the internal web view"
+description = "Each subscriber gets one bill per UTC calendar month present in the data behind a masked token, and staff open the index and subscriber pages on port 8000 to see usage, alerts, and bills."
+covers = ["R6", "R7", "R8"]
+after = [{ epic = 1, needs = "rated events and refusal counts" }, { epic = 2, needs = "recorded alerts and capped roaming charges" }]

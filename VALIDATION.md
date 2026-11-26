@@ -1,71 +1,61 @@
 # Validation
 
 Run on 2026-11-26 (macOS 26 arm64, Python 3.11, git 2.50, GNU Make 3.81, Docker Desktop engine
-29.9.3 with an 8.3 GB / 10 CPU VM, Claude Code 2.1.311 on the host).
+29.9.3 with an 8.3 GB / 10 CPU VM, Claude Code 2.1.311 on the host, 2.1.332 in the CI image).
 
-**Recording provenance.** The replay recording `recordings/NIM-1/` is a **hand-made placeholder**
-for every stage (`provenance = "placeholder"` in its manifest). Real agent output exists for intake
-and specs only, in `recordings/NIM-1-real/` (not used by replay). See "Real agent runs" below.
+## Recording provenance
 
-## Unit tests (no network, no agent)
+`recordings/NIM-1/` is **part real, part hand-written placeholder** (`manifest.toml` per stage and file):
 
-| Command | Result |
+| Stage | Provenance | Where it ran | Model | Duration | Cost |
+|---|---|---|---|---|---|
+| intake (Mary, 9 questions) | real | laptop, `claude -p --resume` | `z-ai/glm-5.3` | — | in the $2.55 below |
+| specs (John → Sofia) + acceptance tests | real | GitLab CI, job `specs` | `z-ai/glm-5.3` | 1629 s, 133 turns | $1.07 |
+| plan: architecture, plans 1.1, 1.2, 2.1, 2.2 | real | GitLab CI, job `plan` | `z-ai/glm-5.3` | 1716 s, 195 turns | $1.71 |
+| plan: plans 3.1, 3.2 | placeholder | — | — | — | — |
+| review (round 1 `revise`, re-plan, round 2 `approve`) | placeholder | — | — | — | — |
+| build (6 stories), candidates `cand-1` … `cand-7` | placeholder | — | — | — | — |
+| code review | placeholder | — | — | — | — |
+
+The real run stopped in the plan job at story 3.1: OpenRouter answered HTTP 403, "Workspace lifetime
+budget of $20.00 exceeded". The account's $20 was used up by all keys together; this course's key
+used **$5.25** in total: $2.55 before this run (the intake, an earlier specs attempt, and one review
+call on `deepseek/deepseek-v4.1-flash`, verdict revise), $1.07 for the specs job, $1.71 for the plan
+job (including the refused call). Claude Code's own cost report is not used (it prices these models
+as Claude); the factory reads the key's usage before and after each agent call.
+
+The placeholder build is a hand-written product that implements the real `architecture.md` and
+passes the six real acceptance tests and the holdout tests.
+
+## The real run (GitLab CI, local GitLab CE, project `root/nimbus-real`)
+
+`ADLC_AGENT=claude`; `OPENROUTER_API_KEY` and the factory's Developer token as masked, protected
+variables; `make ticket` (issue `adlc::draft`) → `make ready` → `make trigger` → `pickup` → branch
+pipeline.
+
+| Job | Result |
 |---|---|
-| `make test` | 44 passed: product skeleton and generator (`tests/unit`), factory with the fake GitLab API (`tests/factory`: lint, REST client, project setup, agent runtime with a stand-in `claude`, metrics, the whole replay pipeline, revise-loop failure, blocked intent at pickup, candidates) |
-| `ruff check factory product generator tests` | clean |
+| pickup | branch `adlc/1-nimbus-mobile-usage-rating-service`, stage pipeline started through the API |
+| specs | pass: 8 requirements, 6 stories (1.1 rate or refuse, 1.2 out-of-bundle charges, 2.1 roaming cap, 2.2 allowance alerts, 3.1 masked monthly bill, 3.2 web pages), 5 evidence scenarios on real seed-42 subscribers; specs lint clean on the first draft |
+| plan | architecture (5 ADRs) and plans 1.1–2.2 written (`ready-for-dev`; 2.2 on BMad's oneshot route), then the 403 at plan 3.1: job failed, issue labelled `adlc::blocked`, the reason on the issue |
 
-Replay build candidates for story 1.1 (outcomes checked by hashed expectations in
-`tests/factory/test_candidates.py`): 8 candidates, 1 passes every gate, 6 fail a gate in the test job,
-1 ends `blocked` in the build job.
+Factory bugs the real run exposed, fixed with tests (`tests/factory`):
 
-## Offline (fake GitLab, `ADLC_OFFLINE=1`, replay)
+- `_bmad-output/` was gitignored, so the BMad ticket tree never reached the next job;
+- agents had no git identity in the CI container, so BMad's own commits failed;
+- the acceptance and holdout gates copied tests flat into a temp directory, so real acceptance tests that
+  read `data/usage/` relative to the repo always failed; frozen copies now run at their own paths in the
+  tree and are restored, and the test job generates the seed-42 data first;
+- plan lint required `Code Map` even for BMad's oneshot plans (story 2.2);
+- specs agent failures did not block the issue; a retried job left `adlc::blocked`;
+- a retried plan or build job re-paid finished work; it now keeps the architecture, ready plans, and
+  built stories of the failed run;
+- an earlier real specs draft named a subscriber that does not exist (`sub_bf40ef395` for
+  `sub_bf40ef3935`): specs lint now checks evidence-scenario subscribers against the seed-42 data and
+  gives the specs agent one fix round (`tests/factory/data/specs-earlier-real-run.md`);
+- holdout tests were tied to the old hand-made product's API; they now use only `create_app(data_dir)`.
 
-In a scratch clone: `intake --recorded`, `intent-lint`, `ticket`, `tickets`, `pickup`, then
-`stage specs`, `plan`, `review`, `build`, `test` for issue #1: all passed; 5 stories built, 8 gates
-passed (unit 30, acceptance 10, holdout 7 at that time). Evidence and mr are covered by the unit
-test with a stand-in for Playwright, and ran for real on GitLab (below).
-
-## Local GitLab (GitLab CE 19.6.2-ce.0, runner v19.6.1, docker executor, image adlc-ci:local)
-
-| Step | Result |
-|---|---|
-| `ci/build-image.sh` | built (Python 3.12, Node 22, uv 0.13.10, Claude Code 2.1.332, Playwright 1.65.2 + Chromium); needed `libatomic1` for Playwright's driver |
-| `local-gitlab/up.sh` | ready after ~2.5 min; GitLab at ~2.5 GB RAM idle |
-| first boot | the default root password was rejected by GitLab (common words), so no root user existed; fixed the default in `compose.yml`, root seeded with `gitlab-rake db:seed_fu` |
-| `token.sh`, `register-runner.sh`, `project.sh` | token, instance runner (network `local-gitlab_default`), project `root/nimbus-factory` with the lab-06-done pipeline |
-| `python -m factory project-setup --ci-gitlab-url http://gitlab:8929` | 6 labels; `main` push/merge Maintainers, `adlc/*` push/merge Developers, no force push; Developer project access token `adlc-factory` as `ADLC_GITLAB_TOKEN` (masked, protected); `OPENROUTER_API_KEY` masked, protected; schedule |
-| `ci-lint` | valid |
-| `ticket` + `trigger ISSUE=…` (replay) | pickup → branch pipeline: specs, plan, review, build, test, evidence, mr all **success**; issue comments for every stage; labels ready → in-progress → in-review |
-| MR | description with artefact links, test summary, gate table, screenshots (uploads API); code review as MR comment; `mr-check` pipeline on the MR head: MR test report 57 tests, 57 passed |
-| merge by the factory token (Developer) | refused by GitLab (HTTP 401) |
-| merge by a person (root) | merged; `close-out` on main labelled the issue `adlc::done` and closed it |
-| close MR with a comment, then pickup | issue labelled `adlc::rejected`, the comment recorded as the reason |
-| replay after a merged run | builds already on main count as applied; pipeline success |
-| real stage on a protected `adlc/*` branch (`ADLC_AGENT_REVIEW=claude`) | the review job saw the protected key and ran `bmad-review` on `deepseek/deepseek-v4.1-flash` (431 s): verdict `revise`, 10 findings tied to R ids; the re-plan then failed because the placeholder recording has no BMad ticket tree (expected for a placeholder) |
-
-Bugs found and fixed during this validation: a regex lost in an edit (specs job crashed), checkout
-over downloaded artifacts, skipped MR pipelines hiding the test report, `--allowedTools` swallowing
-the prompt, uv creating `uv.lock`/`.venv` in the repo.
-
-## Real agent runs (OpenRouter, open-weight models)
-
-| Stage | Model | Result |
-|---|---|---|
-| intake (Mary, `claude -p --resume`, 9 questions) | `z-ai/glm-5.3` | `intent.md` written; intent-lint found 2 problems, fixed by the requester |
-| specs (John then Sofia, headless) | `z-ai/glm-5.3` | `specs.md`: 15 requirements, 6 stories, 5 evidence scenarios, specs lint clean on its own text; one evidence path carries a mistyped subscriber token (real output, kept) |
-| specs: acceptance tests (factory prompt) | `z-ai/glm-5.3` | still running when the run stopped; not recorded |
-| plan, review (local), build, code review | — | not run |
-| review on GitLab (see above) | `deepseek/deepseek-v4.1-flash` | ran, verdict revise |
-
-Spend on the OpenRouter key: **$2.48** at the last check (cap $20). Claude Code's own cost report is
-not used (it prices these models as Claude).
-
-## Not validated
-
-- A real run of plan, review with a revise round, build, and code review, and therefore real build
-  recordings and a recorded revise loop (replay supports `review/review-<n>.md` and
-  `review/plans-<n>/`, but the placeholder recording approves on the first round).
-- The interactive intake (`make intake` with a key) in a terminal: the real interview was driven
-  turn by turn with `claude -p --resume`.
-- The schedule firing on its own (pipelines were started with `make trigger`).
-- `make bmad-install` from scratch on another machine (ran once here, at commit e435a22).
+Also changed in this validation: `make ticket` opens issues as `adlc::draft` and `make ready` signs them;
+`make specs-lint`; metrics and failures read every run branch of an issue and rejected MRs;
+`project-setup` keeps existing CI variables unless `FORCE=1`; the review stage warns when the reviewer
+shares the plan's model.

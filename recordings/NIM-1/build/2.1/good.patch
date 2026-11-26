@@ -1,83 +1,122 @@
 adlc-replay-status: built
-diff --git a/product/roaming.py b/product/roaming.py
-new file mode 100644
-index 0000000..0befefe
---- /dev/null
-+++ b/product/roaming.py
-@@ -0,0 +1,37 @@
-+"""Roaming data daily cap: at most 500 cents of roaming data per subscriber per UTC day.
+adlc-replay-source: hand-written placeholder (the real run stopped before build)
+
+diff --git a/product/plans.py b/product/plans.py
+index a68cfb6..b5e8a4f 100644
+--- a/product/plans.py
++++ b/product/plans.py
+@@ -36,6 +36,9 @@ PLANS: dict[str, Plan] = {
+     "UNL": Plan("UNL", None, 3000 * 60, 5000, Fraction(0), Fraction(10), Fraction(5)),
+ }
+ 
++ROAMING_PER_MB_CENTS = Fraction(25)  # roaming data, any country other than NL: EUR 0.25/MB, never the bundle
++ROAMING_DAILY_CAP_CENTS = 500  # per subscriber token per UTC day
 +
-+The charge that reaches the cap is reduced to what is left of it, later roaming data charges that
-+day are zero, and one ROAMING_CAP alert is raised at the started_at of the charge that reaches it.
-+Home charges and roaming voice/SMS pass through unchanged.
-+"""
+ 
+ def plan(name: str) -> Plan | None:
+     """The plan called `name`, or None for an unknown plan (a refusal reason)."""
+diff --git a/product/rating.py b/product/rating.py
+index 5e0ef18..a884be2 100644
+--- a/product/rating.py
++++ b/product/rating.py
+@@ -10,13 +10,13 @@ from __future__ import annotations
+ import json
+ from collections.abc import Iterable
+ from dataclasses import dataclass
+-from datetime import datetime, timezone
++from datetime import date, datetime, timezone
+ from fractions import Fraction
+ from math import floor
+ from pathlib import Path
+ from typing import Any
+ 
+-from product.plans import PLANS, Plan, plan
++from product.plans import PLANS, ROAMING_DAILY_CAP_CENTS, ROAMING_PER_MB_CENTS, Plan, plan
+ 
+ REASONS = ("duplicate_event_id", "unknown_plan", "unknown_event_type", "negative_quantity")
+ TYPES = ("data", "voice", "sms")
+@@ -33,6 +33,11 @@ class RatedEvent:
+     charge_cents: int
+     quantity: Fraction
+ 
++    @property
++    def roaming(self) -> bool:
++        """Roaming data: a data event outside NL. Voice and SMS abroad draw the home allowances."""
++        return self.type == "data" and self.country != HOME
 +
-+from __future__ import annotations
+ 
+ @dataclass(frozen=True)
+ class Refusal:
+@@ -116,13 +121,27 @@ class _Walk:
+ 
+     def __init__(self) -> None:
+         self.used: dict[tuple[str, str, str], Fraction] = {}  # (subscriber, YYYY-MM, type) -> quantity
++        self.roamed: dict[tuple[str, date], int] = {}  # (subscriber, UTC day) -> roaming cents charged
+         self.alerts: list[Alert] = []
+ 
+     def rate(self, at: datetime, e: dict[str, Any]) -> RatedEvent:
+         qty = Fraction(str(e["quantity"]))
+-        charge = self._home(e["subscriber"], at, PLANS[e["plan"]], e["type"], qty)
++        if e["type"] == "data" and e["country"] != HOME:
++            charge = self._roaming(e["subscriber"], at, qty)
++        else:
++            charge = self._home(e["subscriber"], at, PLANS[e["plan"]], e["type"], qty)
+         return RatedEvent(e["event_id"], e["subscriber"], e["type"], e["country"], at, charge, qty)
+ 
++    def _roaming(self, sub: str, at: datetime, qty: Fraction) -> int:
++        """EUR 0.25/MB, never the bundle; the session reaching the day's cap pays only what is left."""
++        key = (sub, at.date())
++        spent = self.roamed.get(key, 0)
++        charge = min(_round_half_up(qty * ROAMING_PER_MB_CENTS), ROAMING_DAILY_CAP_CENTS - spent)
++        self.roamed[key] = spent + charge
++        if spent < ROAMING_DAILY_CAP_CENTS <= spent + charge:
++            self.alerts.append(Alert(sub, "ROAMING_CAP", at))
++        return charge
 +
-+import dataclasses
-+from collections.abc import Iterable
-+
-+from product.alerts import Alert
-+from product.models import RatedCharge
-+from product.plans import HOME_COUNTRY
-+
-+ROAMING_DAILY_CAP_CENTS = 500
-+
-+
-+def apply_roaming_cap(charges: Iterable[RatedCharge]) -> tuple[list[RatedCharge], list[Alert]]:
-+    spent: dict[tuple[str, str], int] = {}
-+    capped: list[RatedCharge] = []
-+    alerts: list[Alert] = []
-+    for charge in sorted(charges, key=lambda c: c.started_at):
-+        if charge.type != "data" or charge.country == HOME_COUNTRY:
-+            capped.append(charge)
-+            continue
-+        day = charge.started_at.strftime("%Y-%m-%d")
-+        key = (charge.subscriber, day)
-+        before = spent.get(key, 0)
-+        amount = min(charge.amount_cents, ROAMING_DAILY_CAP_CENTS - before)
-+        spent[key] = before + amount
-+        if before < ROAMING_DAILY_CAP_CENTS <= spent[key]:
-+            alerts.append(Alert(charge.subscriber, "ROAMING_CAP", charge.started_at,
-+                                f"{day}: roaming data capped at {ROAMING_DAILY_CAP_CENTS} cents"))
-+        capped.append(dataclasses.replace(charge, amount_cents=amount))
-+    return capped, alerts
-diff --git a/tests/unit/test_roaming.py b/tests/unit/test_roaming.py
-new file mode 100644
-index 0000000..8f048e9
---- /dev/null
-+++ b/tests/unit/test_roaming.py
-@@ -0,0 +1,33 @@
-+from datetime import datetime, timezone
-+
-+from product.models import RatedCharge
-+from product.roaming import ROAMING_DAILY_CAP_CENTS, apply_roaming_cap
-+
-+
-+def ch(event_id, cents, hour, country="DE", type_="data", sub="sub_aaaa000001"):
-+    at = datetime(2026, 3, 2, hour, tzinfo=timezone.utc)
-+    return RatedCharge(event_id, sub, "S", type_, at, country, cents / 25, cents)
+     def _home(self, sub: str, at: datetime, p: Plan, type_: str, qty: Fraction) -> int:
+         """Draw the monthly allowance; the part above it charges at the plan's out-of-bundle price."""
+         key = (sub, _month(at), type_)
+diff --git a/tests/unit/test_rating.py b/tests/unit/test_rating.py
+index 7c7e90e..74f0fad 100644
+--- a/tests/unit/test_rating.py
++++ b/tests/unit/test_rating.py
+@@ -108,3 +108,39 @@ def test_voice_and_sms_allowances_reset_each_utc_month():
+     events += [ev("s-apr", 1.0, "sms", at="2026-04-01T13:00:00Z")]
+     result = charges(rate_events(events))
+     assert (result["v-mar"], result["v-apr"], result["s100"], result["s-apr"]) == (20, 0, 10, 0)
 +
 +
-+def test_cap_reduces_crossing_charge_and_zeroes_rest():
-+    charges, alerts = apply_roaming_cap([ch("a", 300, 9), ch("b", 300, 10), ch("c", 100, 11)])
-+    assert [c.amount_cents for c in charges] == [300, 200, 0]
-+    assert [(a.kind, a.at.hour) for a in alerts] == [("ROAMING_CAP", 10)]
++def caps(result):
++    return [(a.subscriber, a.at.isoformat()) for a in result.alerts if a.kind == "ROAMING_CAP"]
 +
 +
-+def test_home_and_roaming_voice_untouched():
-+    charges, alerts = apply_roaming_cap([ch("a", 900, 9, country="NL"), ch("b", 900, 10, type_="voice")])
-+    assert [c.amount_cents for c in charges] == [900, 900]
-+    assert alerts == []
++def test_the_session_reaching_the_cap_pays_what_is_left_once_per_utc_day():
++    events = [ev("a", 12.0, at="2026-03-02T08:00:00Z", country="BE"),  # 300
++              ev("b", 12.0, at="2026-03-02T09:00:00Z", country="BE"),  # 300 -> 200: the cap
++              ev("c", 50.0, at="2026-03-02T23:59:59Z", country="BE"),
++              ev("d", 4.0, at="2026-03-03T00:00:00Z", country="BE")]
++    result = rate_events(events)
++    assert charges(result) == {"a": 300, "b": 200, "c": 0, "d": 100}
++    assert caps(result) == [("sub_unit000001", "2026-03-02T09:00:00+00:00")]
 +
 +
-+def test_per_subscriber():
-+    charges, alerts = apply_roaming_cap([ch("a", 400, 9), ch("b", 400, 10, sub="sub_bbbb000002")])
-+    assert [c.amount_cents for c in charges] == [400, 400]
-+    assert alerts == []
++def test_one_session_over_the_cap_charges_exactly_the_cap():
++    result = rate_events([ev("big", 3072.0, "data", "UNL", country="FR"), ev("exact", 20.0, sub="x", country="ES")])
++    assert charges(result) == {"big": 500, "exact": 500}
++    assert [s for s, _ in caps(result)] == ["sub_unit000001", "x"]
 +
 +
-+def test_output_in_started_at_order():
-+    charges, _ = apply_roaming_cap([ch("late", 600, 12), ch("early", 100, 8)])
-+    assert [(c.event_id, c.amount_cents) for c in charges] == [("early", 100), ("late", 400)]
-+    assert ROAMING_DAILY_CAP_CENTS == 500
++def test_roaming_rounds_half_up_first_and_never_draws_the_bundle():
++    events = [ev("tiny", 0.02, country="DE"), ev("abroad", 2000.0, at="2026-03-02T09:00:00Z", country="DE"),
++              ev("home", 2048.0, at="2026-03-02T11:00:00Z")]
++    result = rate_events(events)
++    assert charges(result) == {"abroad": 500, "tiny": 0, "home": 0}  # the cap is reached before "tiny"
++    assert [r.roaming for r in result.rated] == [True, True, False]
++    assert charges(rate_events([ev("tiny", 0.02, country="DE")])) == {"tiny": 1}
++
++
++def test_voice_and_sms_abroad_draw_the_home_allowances():
++    events = [ev("call", 6060.0, "voice", country="FR"), ev("text", 1.0, "sms", country="FR")]
++    result = rate_events(events)
++    assert charges(result) == {"call": 20, "text": 0} and caps(result) == []
++    assert not any(r.roaming for r in result.rated)

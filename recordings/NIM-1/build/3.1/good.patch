@@ -1,153 +1,169 @@
 adlc-replay-status: built
-diff --git a/product/web.py b/product/web.py
-index fa53378..c5a1ff5 100644
---- a/product/web.py
-+++ b/product/web.py
-@@ -1,11 +1,11 @@
--"""Web view of the usage-rating service (skeleton: the factory's agents fill it in).
-+"""Web view of the usage-rating service.
- 
-     python -m product.web --port 8000 --data data/usage
- 
- Routes:
-     /healthz                 "ok": the evidence job waits for this before taking screenshots
--    /                        index page
--    /subscribers/<token>     one subscriber's page (404 until a story builds it)
-+    /                        subscribers in the data dir (masked) with event counts, rejected count
-+    /subscribers/<token>     one subscriber's usage (after the roaming cap), alerts and monthly bills
- 
- Standard library only (wsgiref). `create_app(data_dir)` returns the WSGI app, so tests can call
- it without a server.
-@@ -19,6 +19,12 @@ from collections.abc import Callable, Iterable
- from pathlib import Path
- from wsgiref.simple_server import make_server
- 
-+from product.alerts import Alert, allowance_alerts
-+from product.bill import mask, monthly_bills
-+from product.models import RatedCharge
-+from product.rating import load_events, rate
-+from product.roaming import apply_roaming_cap
-+
- Response = tuple[str, str, str]  # status, content type, body
- StartResponse = Callable[[str, list[tuple[str, str]]], object]
- 
-@@ -34,17 +40,64 @@ def page(title: str, body: str) -> str:
-     return PAGE.format(title=html.escape(title), body=body)
- 
- 
-+def euros(cents: int) -> str:
-+    return f"€{cents / 100:.2f}"
-+
-+
-+def index_body(data_dir: Path, charges: list[RatedCharge], rejected: int) -> str:
-+    counts: dict[str, int] = {}
-+    for c in charges:
-+        counts[c.subscriber] = counts.get(c.subscriber, 0) + 1
-+    rows = "".join(
-+        f'<tr><td><a href="/subscribers/{html.escape(token)}">{html.escape(mask(token))}</a></td>'
-+        f"<td>{n}</td></tr>"
-+        for token, n in sorted(counts.items(), key=lambda kv: mask(kv[0])))
-+    return (f"<p>{len(counts)} subscriber(s), {len(charges)} rated event(s), {rejected} rejected event(s) "
-+            f"in <code>{html.escape(str(data_dir))}</code>.</p>"
-+            f"<table><tr><th>Subscriber</th><th>Rated events</th></tr>{rows}</table>")
-+
-+
-+def subscriber_body(own: list[RatedCharge], alerts: list[Alert]) -> str:
-+    usage = "".join(
-+        f"<tr><td>{c.started_at:%Y-%m-%d %H:%M:%S}</td><td>{html.escape(c.type)}</td>"
-+        f"<td>{html.escape(c.country)}</td><td>{c.quantity:g}</td><td>{euros(c.amount_cents)}</td></tr>"
-+        for c in own)
-+    alert_rows = "".join(
-+        f"<li>{a.at:%Y-%m-%d %H:%M:%S} {html.escape(a.kind)} {html.escape(a.detail)}</li>" for a in alerts)
-+    bills = ""
-+    for month in sorted({c.started_at.strftime("%Y-%m") for c in own}):
-+        for bill in monthly_bills(own, month):
-+            lines = "".join(f"<tr><td>{t}</td><td>{euros(v)}</td></tr>" for t, v in bill.lines.items())
-+            bills += (f"<h3>{month}</h3><table>{lines}<tr><td>of which roaming</td>"
-+                      f"<td>{euros(bill.roaming_cents)}</td></tr><tr><th>Total</th>"
-+                      f"<th>{euros(bill.total_cents)}</th></tr></table>")
-+    return (f"<h2>Alerts</h2><ul>{alert_rows or '<li>None</li>'}</ul><h2>Bills</h2>{bills}"
-+            "<h2>Usage</h2><table><tr><th>Started (UTC)</th><th>Type</th><th>Country</th>"
-+            f"<th>Quantity</th><th>Charge</th></tr>{usage}</table>")
-+
-+
- def create_app(data_dir: Path) -> Callable[[dict, StartResponse], Iterable[bytes]]:
-     data_dir = Path(data_dir)
- 
-+    def rated() -> tuple[list[RatedCharge], list[Alert], int]:
-+        result = rate(load_events(data_dir)) if data_dir.is_dir() else rate([])
-+        charges, cap_alerts = apply_roaming_cap(result.charges)
-+        alerts = sorted(allowance_alerts(charges) + cap_alerts, key=lambda a: a.at)
-+        return charges, alerts, len(result.rejected)
-+
-     def route(path: str) -> Response:
-         if path == "/healthz":
-             return "200 OK", "text/plain", "ok"
-         if path == "/":
--            files = sorted(data_dir.glob("usage-*.jsonl"))
--            body = (f"<p>Nimbus Mobile usage-rating service. {len(files)} day file(s) of usage in "
--                    f"<code>{html.escape(str(data_dir))}</code>.</p><p>Nothing is rated yet.</p>")
--            return "200 OK", "text/html", page("Nimbus usage rating", body)
-+            charges, _, rejected = rated()
-+            return "200 OK", "text/html", page("Nimbus usage rating", index_body(data_dir, charges, rejected))
-+        if path.startswith("/subscribers/"):
-+            token = path.removeprefix("/subscribers/")
-+            charges, alerts, _ = rated()
-+            own = [c for c in charges if c.subscriber == token]
-+            if own:
-+                body = subscriber_body(own, [a for a in alerts if a.subscriber == token])
-+                return "200 OK", "text/html", page(f"Subscriber {mask(token)}", body)
-         return "404 Not Found", "text/html", page("Not found", f"<p>{html.escape(path)}</p>")
- 
-     def app(environ: dict, start_response: StartResponse) -> Iterable[bytes]:
-diff --git a/tests/unit/test_web.py b/tests/unit/test_web.py
+adlc-replay-source: hand-written placeholder (the real run stopped before build)
+
+diff --git a/product/billing.py b/product/billing.py
 new file mode 100644
-index 0000000..7a7579e
+index 0000000..a044403
 --- /dev/null
-+++ b/tests/unit/test_web.py
-@@ -0,0 +1,45 @@
++++ b/product/billing.py
+@@ -0,0 +1,57 @@
++"""Bills: one per subscriber per UTC calendar month present in the data, behind the mask (R7, R8).
++
++Aggregates a `RatingResult` only; never re-reads the feed. Bills are keyed by the raw token, the
++`Bill` inside carries the masked one (architecture D3, D5).
++"""
++
++from __future__ import annotations
++
++from collections import defaultdict
++from dataclasses import asdict, dataclass
++from typing import Any
++
++from product.masking import mask_token
++from product.rating import TYPES, RatingResult
++
++
++@dataclass(frozen=True)
++class BillLine:
++    type: str
++    charged_cents: int
++
++
++@dataclass(frozen=True)
++class Bill:
++    subscriber: str  # masked
++    month: str  # YYYY-MM
++    lines: list[BillLine]
++    roaming_cents: int  # the roaming part of the data line
++    total_cents: int
++
++    def to_dict(self) -> dict[str, Any]:
++        """JSON-serialisable; the raw token is never in it."""
++        return asdict(self)
++
++
++def build_bills(result: RatingResult) -> dict[str, dict[str, Bill]]:
++    """{raw token: {"YYYY-MM": Bill}} for every month a subscriber has rated or refused events in."""
++    sums: dict[str, dict[str, dict[str, int]]] = defaultdict(dict)
++    for f in result.refusals.records:  # a month present only in refused events still gets a bill
++        sums[f.subscriber].setdefault(f"{f.started_at:%Y-%m}", _empty())
++    for r in result.rated:
++        cell = sums[r.subscriber].setdefault(f"{r.started_at:%Y-%m}", _empty())
++        cell[r.type] += r.charge_cents
++        if r.roaming:
++            cell["roaming"] += r.charge_cents
++    bills: dict[str, dict[str, Bill]] = {}
++    for token, months in sums.items():
++        bills[token] = {}
++        for month, cell in sorted(months.items()):
++            lines = [BillLine(t, cell[t]) for t in TYPES if cell[t]]
++            bills[token][month] = Bill(mask_token(token), month, lines, cell["roaming"],
++                                       sum(line.charged_cents for line in lines))
++    return bills
++
++
++def _empty() -> dict[str, int]:
++    return dict.fromkeys((*TYPES, "roaming"), 0)
+diff --git a/product/masking.py b/product/masking.py
+new file mode 100644
+index 0000000..f2ca13e
+--- /dev/null
++++ b/product/masking.py
+@@ -0,0 +1,17 @@
++"""The one deterministic subscriber-token mask (architecture D5): display and export only, never a key."""
++
++from __future__ import annotations
++
++PREFIX = "sub_"
++KEEP = 4
++
++
++def mask_token(token: str) -> str:
++    """`sub_1a2b3c4d5e` -> `sub_******4d5e`: the prefix and the last 4 kept, the rest starred.
++
++    A token with 4 characters or fewer after the prefix is starred completely.
++    """
++    prefix = PREFIX if token.startswith(PREFIX) else ""
++    body = token[len(prefix):]
++    kept = body[-KEEP:] if len(body) > KEEP else ""
++    return prefix + "*" * (len(body) - len(kept)) + kept
+diff --git a/tests/unit/test_billing.py b/tests/unit/test_billing.py
+new file mode 100644
+index 0000000..a8bffd2
+--- /dev/null
++++ b/tests/unit/test_billing.py
+@@ -0,0 +1,50 @@
++"""Unit tests for product.billing: per-month bills, lines, the roaming part, the masked export."""
++
 +import json
 +
-+from product.web import create_app
++from product.billing import build_bills
++from product.rating import rate_events
 +
-+TOKEN = "sub_1a2b3c4d5e"
-+
-+
-+def get(app, path):
-+    seen = {}
-+    body = b"".join(app({"PATH_INFO": path}, lambda status, headers: seen.update(status=status)))
-+    return seen["status"], body.decode()
++TOKEN = "sub_unit0b1112"
 +
 +
-+def write_day(tmp_path, rows):
-+    with (tmp_path / "usage-2026-03-02.jsonl").open("w") as fh:
-+        for r in rows:
-+            fh.write(json.dumps(r) + "\n")
++def ev(event_id, quantity, type_="data", at="2026-03-02T10:00:00Z", country="NL", plan="S", sub=TOKEN):
++    return {"event_id": event_id, "subscriber": sub, "plan": plan, "type": type_, "started_at": at,
++            "country": country, "quantity": quantity}
 +
 +
-+def ev(event_id, quantity, country="NL", plan="S", type_="data", hour=10):
-+    return {"event_id": event_id, "subscriber": TOKEN, "plan": plan, "type": type_,
-+            "started_at": f"2026-03-02T{hour:02d}:00:00Z", "country": country, "quantity": quantity}
++def lines(bill):
++    return {line.type: line.charged_cents for line in bill.lines}
 +
 +
-+def test_index_masks_and_counts(tmp_path):
-+    write_day(tmp_path, [ev("a", 1.0), ev("b", 1.0), ev("c", 1.0, plan="XL")])
-+    status, body = get(create_app(tmp_path), "/")
-+    assert status == "200 OK"
-+    assert "sub_******4d5e" in body and f'href="/subscribers/{TOKEN}"' in body
-+    assert "2 rated event(s), 1 rejected event(s)" in body
++def test_lines_roaming_part_and_total():
++    events = [ev("home", 2100.0), ev("abroad", 4.0, country="BE"), ev("call", 6030.0, "voice"),
++              *[ev(f"s{i:03d}", 1.0, "sms") for i in range(101)]]
++    bill = build_bills(rate_events(events))[TOKEN]["2026-03"]
++    assert lines(bill) == {"data": 204, "voice": 10, "sms": 10}  # 104 home + 100 roaming
++    assert (bill.roaming_cents, bill.total_cents, bill.month) == (100, 224, "2026-03")
 +
 +
-+def test_subscriber_page_capped_alerts_bill(tmp_path):
-+    write_day(tmp_path, [ev("a", 30.0, country="DE", hour=9), ev("b", 3000.0, hour=11)])
-+    status, body = get(create_app(tmp_path), f"/subscribers/{TOKEN}")
-+    assert status == "200 OK"
-+    assert "ROAMING_CAP" in body and "ALLOWANCE_100" in body
-+    assert "€5.00" in body and "2026-03" in body
++def test_one_bill_per_utc_month_and_in_bundle_gets_no_line():
++    events = [ev("mar", 2100.0, at="2026-03-31T12:00:00Z"), ev("apr", 10.0, at="2026-04-01T12:00:00Z")]
++    bills = build_bills(rate_events(events))[TOKEN]
++    assert list(bills) == ["2026-03", "2026-04"]
++    assert lines(bills["2026-03"]) == {"data": 104} and bills["2026-04"].lines == []
++    assert bills["2026-04"].total_cents == 0
 +
 +
-+def test_unknown_subscriber_404_and_healthz(tmp_path):
-+    write_day(tmp_path, [ev("a", 1.0)])
-+    app = create_app(tmp_path)
-+    assert get(app, "/subscribers/sub_nobody0000")[0] == "404 Not Found"
-+    assert get(app, "/healthz") == ("200 OK", "ok")
++def test_a_month_with_only_refused_events_still_gets_an_empty_bill():
++    bills = build_bills(rate_events([ev("neg", -1.0, sub="sub_unit0c2223")]))
++    assert bills["sub_unit0c2223"]["2026-03"].lines == []
++
++
++def test_keyed_by_the_raw_token_masked_inside_and_in_the_export():
++    bill = build_bills(rate_events([ev("x", 1.0)]))[TOKEN]["2026-03"]
++    assert bill.subscriber == "sub_******1112"
++    export = json.dumps(bill.to_dict())
++    assert TOKEN not in export and TOKEN[4:] not in export and "sub_******1112" in export
++    assert json.loads(export)["total_cents"] == 0
++
++
++def test_no_events_no_bills():
++    assert build_bills(rate_events([])) == {}
+diff --git a/tests/unit/test_masking.py b/tests/unit/test_masking.py
+new file mode 100644
+index 0000000..f437258
+--- /dev/null
++++ b/tests/unit/test_masking.py
+@@ -0,0 +1,18 @@
++"""Unit tests for product.masking."""
++
++import pytest
++
++from product.masking import mask_token
++
++
++@pytest.mark.parametrize(("token", "masked"), [
++    ("sub_1a2b3c4d5e", "sub_******4d5e"),
++    ("sub_eb75b27455", "sub_******7455"),
++    ("sub_12345", "sub_*2345"),
++    ("sub_1234", "sub_****"),
++    ("sub_", "sub_"),
++    ("abcdefgh", "****efgh"),
++])
++def test_mask_token(token, masked):
++    assert mask_token(token) == masked
++    assert mask_token(token) == mask_token(token)  # deterministic

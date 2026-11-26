@@ -1,0 +1,166 @@
+adlc-replay-status: built
+adlc-replay-source: hand-written placeholder (the real run stopped before build)
+
+diff --git a/product/web.py b/product/web.py
+index fa53378..605dac8 100644
+--- a/product/web.py
++++ b/product/web.py
+@@ -1,11 +1,14 @@
+-"""Web view of the usage-rating service (skeleton: the factory's agents fill it in).
++"""Web view of the usage-rating service: internal staff only, every token masked on screen (R8).
+ 
+     python -m product.web --port 8000 --data data/usage
+ 
+ Routes:
+     /healthz                 "ok": the evidence job waits for this before taking screenshots
+-    /                        index page
+-    /subscribers/<token>     one subscriber's page (404 until a story builds it)
++    /                        index: every subscriber masked, with its rated and refused event counts
++    /subscribers/<token>     one subscriber: rated usage (after the roaming cap), alerts, bills
++
++The raw token appears only in the page address and link targets, never in rendered text. The feed
++is rated once when the app is created; pages are served from memory.
+ 
+ Standard library only (wsgiref). `create_app(data_dir)` returns the WSGI app, so tests can call
+ it without a server.
+@@ -15,10 +18,15 @@ from __future__ import annotations
+ 
+ import argparse
+ import html
++from collections import Counter, defaultdict
+ from collections.abc import Callable, Iterable
+ from pathlib import Path
+ from wsgiref.simple_server import make_server
+ 
++from product.billing import Bill, build_bills
++from product.masking import mask_token
++from product.rating import Alert, RatedEvent, RatingResult, rate_feed
++
+ Response = tuple[str, str, str]  # status, content type, body
+ StartResponse = Callable[[str, list[tuple[str, str]]], object]
+ 
+@@ -35,17 +43,27 @@ def page(title: str, body: str) -> str:
+ 
+ 
+ def create_app(data_dir: Path) -> Callable[[dict, StartResponse], Iterable[bytes]]:
+-    data_dir = Path(data_dir)
++    result = rate_feed(Path(data_dir))
++    bills = build_bills(result)
++    rated: dict[str, list[RatedEvent]] = defaultdict(list)
++    alerts: dict[str, list[Alert]] = defaultdict(list)
++    for r in result.rated:
++        rated[r.subscriber].append(r)
++    for a in result.alerts:
++        alerts[a.subscriber].append(a)
++    refused = Counter(f.subscriber for f in result.refusals.records)
++    tokens = sorted(set(rated) | set(refused))
+ 
+     def route(path: str) -> Response:
+         if path == "/healthz":
+             return "200 OK", "text/plain", "ok"
+         if path == "/":
+-            files = sorted(data_dir.glob("usage-*.jsonl"))
+-            body = (f"<p>Nimbus Mobile usage-rating service. {len(files)} day file(s) of usage in "
+-                    f"<code>{html.escape(str(data_dir))}</code>.</p><p>Nothing is rated yet.</p>")
+-            return "200 OK", "text/html", page("Nimbus usage rating", body)
+-        return "404 Not Found", "text/html", page("Not found", f"<p>{html.escape(path)}</p>")
++            return "200 OK", "text/html", page("Nimbus usage rating", index(result, tokens, rated, refused))
++        token = path.removeprefix("/subscribers/")
++        if path.startswith("/subscribers/") and token in bills:
++            body = subscriber(rated[token], refused[token], alerts[token], bills[token])
++            return "200 OK", "text/html", page(f"Subscriber {mask_token(token)}", body)
++        return "404 Not Found", "text/html", page("Not found", "<p>No such page.</p>")
+ 
+     def app(environ: dict, start_response: StartResponse) -> Iterable[bytes]:
+         status, ctype, body = route(environ.get("PATH_INFO", "/"))
+@@ -55,6 +73,41 @@ def create_app(data_dir: Path) -> Callable[[dict, StartResponse], Iterable[bytes
+     return app
+ 
+ 
++def table(head: Iterable[str], rows: Iterable[Iterable[object]]) -> str:
++    cells = "".join(f"<th>{html.escape(h)}</th>" for h in head)
++    body = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows)
++    return f"<table><tr>{cells}</tr>{body}</table>"
++
++
++def index(result: RatingResult, tokens: list[str], rated: dict[str, list[RatedEvent]],
++          refused: Counter[str]) -> str:
++    report = result.refusals
++    counts = ", ".join(f"{reason} {n}" for reason, n in report.counts.items())
++    rows = [(f'<a href="/subscribers/{html.escape(t)}">{html.escape(mask_token(t))}</a>', len(rated[t]),
++             refused[t]) for t in tokens]
++    return (f"<p>{len(tokens)} subscribers, {len(result.rated)} events rated, {report.total} refused "
++            f"({html.escape(counts)}).</p><details><summary>Refused event ids</summary><p>"
++            + html.escape(" ".join(report.event_ids)) + "</p></details>"
++            + table(("Subscriber", "Rated events", "Refused events"), rows))
++
++
++def subscriber(rated: list[RatedEvent], refused: int, alerts: list[Alert], bills: dict[str, Bill]) -> str:
++    units = {"data": "MB", "voice": "s", "sms": "SMS"}
++    parts = [f"<p>{len(rated)} rated events, {refused} refused events.</p><h2>Alerts</h2>",
++             table(("Alert", "At (UTC)"), ((a.kind, f"{a.at:%Y-%m-%d %H:%M:%S}") for a in alerts))]
++    for month, bill in bills.items():
++        lines = [(line.type, line.charged_cents) for line in bill.lines]
++        parts += [f"<h2>Bill {month} for {html.escape(bill.subscriber)}</h2>",
++                  table(("Line", "Charged (cents)"), [*lines, ("of which roaming", bill.roaming_cents),
++                                                      ("total", bill.total_cents)])]
++    usage = [(f"{r.started_at:%Y-%m-%d %H:%M:%S}", r.type, r.country, f"{float(r.quantity):g} {units[r.type]}",
++              r.charge_cents) for r in rated]
++    parts += ["<h2>Rated usage (after the roaming cap)</h2>",
++              table(("Started (UTC)", "Type", "Country", "Quantity", "Charge (cents)"),
++                    [*usage, ("total", "", "", "", sum(r.charge_cents for r in rated))])]
++    return "".join(parts)
++
++
+ def main(argv: list[str] | None = None) -> int:
+     p = argparse.ArgumentParser(prog="python -m product.web")
+     p.add_argument("--port", type=int, default=8000)
+diff --git a/tests/unit/test_web.py b/tests/unit/test_web.py
+new file mode 100644
+index 0000000..0ea895c
+--- /dev/null
++++ b/tests/unit/test_web.py
+@@ -0,0 +1,43 @@
++"""Unit tests for product.web: the masked index and the subscriber page over a small feed."""
++
++import json
++
++from product.web import create_app
++
++TOKEN = "sub_unit0d3344"
++
++
++def get(tmp_path, path, events):
++    (tmp_path / "usage-2026-03-02.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
++    seen = {}
++    body = b"".join(create_app(tmp_path)({"PATH_INFO": path}, lambda status, headers: seen.update(s=status)))
++    return seen["s"], body.decode()
++
++
++def ev(event_id, quantity, plan="S", country="NL", type_="data"):
++    return {"event_id": event_id, "subscriber": TOKEN, "plan": plan, "type": type_,
++            "started_at": "2026-03-02T10:00:00Z", "country": country, "quantity": quantity}
++
++
++FEED = [ev("a", 2100.0), ev("b", 30.0, country="FR"), ev("c", -1.0), ev("a", 1.0)]
++
++
++def test_index_masks_and_counts(tmp_path):
++    status, body = get(tmp_path, "/", FEED)
++    assert status == "200 OK"
++    row = f'<tr><td><a href="/subscribers/{TOKEN}">sub_******3344</a></td><td>2</td><td>2</td></tr>'
++    assert row in body  # 2 rated; 2 refused (negative quantity, duplicate)
++    assert TOKEN[4:] not in body.replace(f"/subscribers/{TOKEN}", "")
++
++
++def test_subscriber_page(tmp_path):
++    status, body = get(tmp_path, f"/subscribers/{TOKEN}", FEED)
++    assert status == "200 OK" and TOKEN[4:] not in body.replace(f"/subscribers/{TOKEN}", "")
++    for text in ("sub_******3344", "ALLOWANCE_80", "ALLOWANCE_100", "ROAMING_CAP", "Bill 2026-03",
++                 "<td>data</td><td>604</td>", "<td>of which roaming</td><td>500</td>", "2 refused events"):
++        assert text in body, text
++
++
++def test_unknown_pages_are_404_without_echoing_the_token(tmp_path):
++    status, body = get(tmp_path, "/subscribers/sub_nobody00001", FEED)
++    assert status == "404 Not Found" and "nobody" not in body

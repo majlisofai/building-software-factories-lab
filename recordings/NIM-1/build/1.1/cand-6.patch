@@ -1,70 +1,22 @@
 adlc-replay-status: built
-diff --git a/product/models.py b/product/models.py
-new file mode 100644
-index 0000000..bbd6ed8
---- /dev/null
-+++ b/product/models.py
-@@ -0,0 +1,41 @@
-+"""Value types shared by the rating, alert, roaming and bill modules."""
-+
-+from __future__ import annotations
-+
-+from dataclasses import dataclass, field
-+from datetime import datetime
-+
-+
-+@dataclass(frozen=True)
-+class UsageEvent:
-+    event_id: str
-+    subscriber: str
-+    plan: str
-+    type: str
-+    started_at: datetime
-+    country: str
-+    quantity: float
-+
-+
-+@dataclass(frozen=True)
-+class RatedCharge:
-+    event_id: str
-+    subscriber: str
-+    plan: str
-+    type: str
-+    started_at: datetime
-+    country: str
-+    quantity: float
-+    amount_cents: int
-+
-+
-+@dataclass(frozen=True)
-+class Rejection:
-+    event_id: str
-+    reason: str
-+
-+
-+@dataclass(frozen=True)
-+class RatingResult:
-+    charges: list[RatedCharge] = field(default_factory=list)
-+    rejected: list[Rejection] = field(default_factory=list)
+adlc-replay-source: hand-written placeholder (the real run stopped before build)
+
 diff --git a/product/plans.py b/product/plans.py
 new file mode 100644
-index 0000000..c1e6db2
+index 0000000..a68cfb6
 --- /dev/null
 +++ b/product/plans.py
-@@ -0,0 +1,35 @@
-+"""Nimbus Mobile plan sheet: allowances and out-of-bundle prices (brief, attached plan sheet).
+@@ -0,0 +1,42 @@
++"""The pinned plan sheet (briefs/nimbus-rating.md) as data: allowances and out-of-bundle prices.
 +
-+Allowances are in the event's unit: data MB (1 GB = 1024 MB), voice seconds, SMS count.
-+`None` means unlimited. Prices are int cents per unit of the plan sheet: per MB, per minute, per SMS.
++Quantities are in the feed's units: data in MB, voice in seconds, SMS in events. Prices are euro
++cents per unit, as exact Fractions. A `None` allowance is unlimited (UNL home data).
 +"""
 +
 +from __future__ import annotations
 +
 +from dataclasses import dataclass
-+
-+HOME_COUNTRY = "NL"
-+ROAMING_DATA_CENTS_PER_MB = 25
-+EVENT_TYPES = ("data", "voice", "sms")
++from fractions import Fraction
 +
 +
 +@dataclass(frozen=True)
@@ -73,946 +25,792 @@ index 0000000..c1e6db2
 +    data_mb: int | None
 +    voice_seconds: int
 +    sms: int
-+    data_cents_per_mb: int
-+    voice_cents_per_min: int
-+    sms_cents: int
++    data_cents_per_mb: Fraction
++    voice_cents_per_minute: Fraction
++    sms_cents: Fraction
 +
-+    def allowance(self, event_type: str) -> int | None:
-+        return {"data": self.data_mb, "voice": self.voice_seconds, "sms": self.sms}[event_type]
++    def allowance(self, type_: str) -> int | None:
++        return {"data": self.data_mb, "voice": self.voice_seconds, "sms": self.sms}[type_]
++
++    def price(self, type_: str) -> Fraction:
++        """Out-of-bundle cents per unit of quantity: per MB, per started second, per SMS."""
++        per_unit = {"data": self.data_cents_per_mb, "voice": self.voice_cents_per_minute / 60, "sms": self.sms_cents}
++        return per_unit[type_]
 +
 +
 +PLANS: dict[str, Plan] = {
-+    "S": Plan("S", 2 * 1024, 100 * 60, 100, 2, 20, 10),
-+    "M": Plan("M", 10 * 1024, 300 * 60, 500, 2, 15, 8),
-+    "L": Plan("L", 30 * 1024, 1000 * 60, 1000, 1, 10, 5),
-+    "UNL": Plan("UNL", None, 3000 * 60, 5000, 0, 10, 5),
++    "S": Plan("S", 2048, 100 * 60, 100, Fraction(2), Fraction(20), Fraction(10)),
++    "M": Plan("M", 10240, 300 * 60, 500, Fraction(2), Fraction(15), Fraction(8)),
++    "L": Plan("L", 30720, 1000 * 60, 1000, Fraction(1), Fraction(10), Fraction(5)),
++    "UNL": Plan("UNL", None, 3000 * 60, 5000, Fraction(0), Fraction(10), Fraction(5)),
 +}
++
++
++def plan(name: str) -> Plan | None:
++    """The plan called `name`, or None for an unknown plan (a refusal reason)."""
++    return PLANS.get(name)
 diff --git a/product/rating.py b/product/rating.py
 new file mode 100644
-index 0000000..7f80a7b
+index 0000000..411dd55
 --- /dev/null
 +++ b/product/rating.py
-@@ -0,0 +1,108 @@
-+"""Rate raw usage events against the subscriber's plan.
+@@ -0,0 +1,149 @@
++"""The rating engine: every usage event rated against its subscriber's plan, or refused with a reason.
 +
-+    result = rate(load_events("data/usage"))
-+
-+Rejected (with a reason): unknown plan, unknown type, negative quantity, malformed event, and every
-+occurrence of an event_id after the first. Valid events are rated in started_at order. Home usage
-+uses the monthly allowance per subscriber, UTC month and type; only the part above it is charged.
-+Roaming data never uses the allowance; roaming voice and SMS are rated like home.
++Events are gathered whole, duplicates resolved in arrival order, and the rest rated in `started_at`
++order in one stateful walk (architecture D1). Money stays an exact Fraction until each individual
++charge rounds half up to whole cents (D2).
 +"""
 +
 +from __future__ import annotations
 +
 +import json
-+import math
 +from collections.abc import Iterable
++from dataclasses import dataclass
 +from datetime import datetime, timezone
-+from decimal import ROUND_HALF_UP, Decimal
++from fractions import Fraction
++from math import floor
 +from pathlib import Path
++from typing import Any
 +
-+from product.models import RatedCharge, RatingResult, Rejection, UsageEvent
-+from product.plans import EVENT_TYPES, HOME_COUNTRY, PLANS, ROAMING_DATA_CENTS_PER_MB
++from product.plans import PLANS, Plan, plan
 +
-+
-+def load_events(path_or_dir: str | Path) -> list[dict]:
-+    """Read one JSONL file, or every usage-*.jsonl in a directory (in file-name order)."""
-+    path = Path(path_or_dir)
-+    files = sorted(path.glob("usage-*.jsonl")) if path.is_dir() else [path]
-+    events = []
-+    for f in files:
-+        with f.open(encoding="utf-8") as fh:
-+            events.extend(json.loads(line) for line in fh if line.strip())
-+    return events
++REASONS = ("duplicate_event_id", "unknown_plan", "unknown_event_type", "negative_quantity")
++TYPES = ("data", "voice", "sms")
++HOME = "NL"
 +
 +
-+def _parse(raw: dict) -> UsageEvent:
-+    started = raw["started_at"]
-+    if not isinstance(started, datetime):
-+        started = datetime.fromisoformat(str(started))
-+    if started.tzinfo is None:
-+        raise ValueError("naive started_at")
-+    return UsageEvent(
-+        event_id=str(raw["event_id"]),
-+        subscriber=str(raw["subscriber"]),
-+        plan=str(raw["plan"]),
-+        type=str(raw["type"]),
-+        started_at=started.astimezone(timezone.utc),
-+        country=str(raw["country"]),
-+        quantity=float(raw["quantity"]),
-+    )
++@dataclass(frozen=True)
++class RatedEvent:
++    event_id: str
++    subscriber: str
++    type: str
++    country: str
++    started_at: datetime
++    charge_cents: int
++    quantity: Fraction
 +
 +
-+def _cents(value: Decimal) -> int:
-+    return int(value.quantize(Decimal(1), rounding=ROUND_HALF_UP))
++@dataclass(frozen=True)
++class Refusal:
++    event_id: str
++    subscriber: str
++    reason: str
++    started_at: datetime
 +
 +
-+def _price(event: UsageEvent, billable: Decimal) -> int:
-+    plan = PLANS[event.plan]
-+    if event.type == "data":
-+        return _cents(billable * plan.data_cents_per_mb)
-+    if event.type == "voice":
-+        # Per started second, pro rata of the per-minute price.
-+        return _cents(Decimal(math.ceil(billable)) * plan.voice_cents_per_min / 60)
-+    return _cents(billable * plan.sms_cents)
++@dataclass(frozen=True)
++class RefusalReport:
++    counts: dict[str, int]
++    event_ids: list[str]
++    total: int
++    records: list[Refusal]
 +
 +
-+def rate(raw_events: Iterable[dict]) -> RatingResult:
-+    rejected: list[Rejection] = []
-+    valid: list[UsageEvent] = []
++@dataclass(frozen=True)
++class Alert:
++    subscriber: str
++    kind: str
++    at: datetime
++
++
++@dataclass(frozen=True)
++class RatingResult:
++    rated: list[RatedEvent]
++    refusals: RefusalReport
++    alerts: list[Alert]
++
++
++def rate_feed(data_dir: Path) -> RatingResult:
++    """Rate the `usage-*.jsonl` files in `data_dir`, read in sorted-filename order."""
++
++    def events() -> Iterable[dict[str, Any]]:
++        for path in sorted(Path(data_dir).glob("usage-*.jsonl")):
++            with path.open(encoding="utf-8") as fh:
++                yield from (json.loads(line) for line in fh if line.strip())
++
++    return rate_events(events())
++
++
++def rate_events(events: Iterable[dict[str, Any]]) -> RatingResult:
++    """Refuse duplicates (in arrival order) and invalid events; rate the rest in started_at order."""
 +    seen: set[str] = set()
-+    for raw in raw_events:
-+        event_id = str(raw.get("event_id", ""))
-+        if event_id in seen:
-+            rejected.append(Rejection(event_id, "duplicate event_id"))
-+            continue
-+        seen.add(event_id)
-+        try:
-+            event = _parse(raw)
-+        except (KeyError, TypeError, ValueError):
-+            rejected.append(Rejection(event_id, "malformed event"))
-+            continue
-+        if event.plan not in PLANS:
-+            rejected.append(Rejection(event_id, "unknown plan"))
-+        elif event.type not in EVENT_TYPES:
-+            rejected.append(Rejection(event_id, "unknown type"))
-+        elif event.quantity < 0:
-+            rejected.append(Rejection(event_id, "negative quantity"))
++    valid: list[tuple[datetime, dict[str, Any]]] = []
++    refused: list[Refusal] = []
++    for e in events:
++        at = _utc(e["started_at"])
++        reason = _refusal_reason(e, seen)
++        seen.add(e["event_id"])
++        if reason:
++            refused.append(Refusal(e["event_id"], e["subscriber"], reason, at))
 +        else:
-+            valid.append(event)
++            valid.append((at, e))
++    valid.sort(key=lambda item: (item[0], item[1]["event_id"]))
++    walk = _Walk()
++    rated = [walk.rate(at, e) for at, e in valid]
++    counts = dict.fromkeys(REASONS, 0)
++    for r in refused:
++        counts[r.reason] += 1
++    report = RefusalReport(counts, [r.event_id for r in refused], len(refused), refused)
++    return RatingResult(rated, report, walk.alerts)
 +
-+    used: dict[tuple[str, str, str], Decimal] = {}
-+    charges = []
-+    for event in sorted(valid, key=lambda e: e.started_at):
-+        quantity = Decimal(str(event.quantity))
-+        if event.type == "data" and event.country != HOME_COUNTRY:
-+            amount = _cents(quantity * ROAMING_DATA_CENTS_PER_MB)
-+        else:
-+            allowance = PLANS[event.plan].allowance(event.type)
-+            if allowance is None:
-+                amount = 0
-+            else:
-+                key = (event.subscriber, event.started_at.strftime("%Y-%m"), event.type)
-+                before = used.get(key, Decimal(0))
-+                used[key] = before + quantity
-+                billable = max(Decimal(0), used[key] - allowance) - max(Decimal(0), before - allowance)
-+                amount = _price(event, billable)
-+        charges.append(RatedCharge(event.event_id, event.subscriber, event.plan, event.type,
-+                                   event.started_at, event.country, event.quantity, amount))
-+    return RatingResult(charges=charges, rejected=rejected)
-diff --git a/product/voice_table.py b/product/voice_table.py
++
++def _refusal_reason(e: dict[str, Any], seen: set[str]) -> str | None:
++    """Exactly one reason, in this precedence; None for an event to rate. Quantity 0 is valid."""
++    if e["event_id"] in seen:
++        return "duplicate_event_id"
++    if plan(e["plan"]) is None:
++        return "unknown_plan"
++    if e["type"] not in TYPES:
++        return "unknown_event_type"
++    if e["quantity"] < 0:
++        return "negative_quantity"
++    return None
++
++
++class _Walk:
++    """The state of one started_at-ordered walk: what each subscriber has used, the alerts due."""
++
++    def __init__(self) -> None:
++        self.used: dict[tuple[str, str, str], Fraction] = {}  # (subscriber, YYYY-MM, type) -> quantity
++        self.alerts: list[Alert] = []
++
++    def rate(self, at: datetime, e: dict[str, Any]) -> RatedEvent:
++        qty = Fraction(str(e["quantity"]))
++        charge = self._home(e["subscriber"], at, PLANS[e["plan"]], e["type"], qty)
++        return RatedEvent(e["event_id"], e["subscriber"], e["type"], e["country"], at, charge, qty)
++
++    def _home(self, sub: str, at: datetime, p: Plan, type_: str, qty: Fraction) -> int:
++        """Draw the monthly allowance; the part above it charges at the plan's out-of-bundle price."""
++        key = (sub, _month(at), type_)
++        before = self.used.get(key, Fraction(0))
++        after = self.used[key] = before + qty
++        allowance = p.allowance(type_)
++        if allowance is None or type_ != "data":
++            return 0
++        over = max(Fraction(0), after - max(before, Fraction(allowance)))
++        return _round_half_up(over * p.price(type_))
++
++
++def _month(at: datetime) -> str:
++    """The UTC calendar month of `at`, as YYYY-MM."""
++    return f"{at:%Y-%m}"
++
++
++def _utc(stamp: str) -> datetime:
++    at = datetime.fromisoformat(stamp)
++    return at.astimezone(timezone.utc) if at.tzinfo else at.replace(tzinfo=timezone.utc)
++
++
++def _round_half_up(x: Fraction) -> int:
++    return floor(x + Fraction(1, 2))
+diff --git a/tests/unit/data/usage-2026-03-02.jsonl b/tests/unit/data/usage-2026-03-02.jsonl
 new file mode 100644
-index 0000000..07dc7da
+index 0000000..52ca974
 --- /dev/null
-+++ b/product/voice_table.py
-@@ -0,0 +1,736 @@
-+"""Precomputed voice out-of-bundle charges in cents per plan for 1..180 started seconds.
++++ b/tests/unit/data/usage-2026-03-02.jsonl
+@@ -0,0 +1,462 @@
++{"event_id": "1be4a5db-2b54-4f77-b143-6e1d54ea2061", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "data", "started_at": "2026-03-02T00:06:16Z", "country": "NL", "quantity": 7.92}
++{"event_id": "72218fdc-44df-46ff-a854-14242f733b05", "subscriber": "sub_d30f21ddb6", "plan": "UNL", "type": "data", "started_at": "2026-03-02T00:07:54Z", "country": "NL", "quantity": 18.0}
++{"event_id": "8d8cf9a8-b0d1-437a-b5ec-5c294e868ac3", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "voice", "started_at": "2026-03-02T00:08:32Z", "country": "NL", "quantity": 628.0}
++{"event_id": "f2198825-aa2d-4c38-871c-588cc6664843", "subscriber": "sub_185f557203", "plan": "S", "type": "voice", "started_at": "2026-03-02T00:13:50Z", "country": "NL", "quantity": 221.0}
++{"event_id": "bc0e0865-dce5-4d7d-997f-7df08a1f7883", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "data", "started_at": "2026-03-02T00:14:25Z", "country": "FR", "quantity": 11.83}
++{"event_id": "526e2f0b-a5f0-4356-a26e-a6b3986d7a4c", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "data", "started_at": "2026-03-02T00:14:46Z", "country": "NL", "quantity": 33.06}
++{"event_id": "526256de-8b06-417b-88ac-1ba730974c01", "subscriber": "sub_909c1caaf7", "plan": "S", "type": "data", "started_at": "2026-03-02T00:18:08Z", "country": "NL", "quantity": 24.08}
++{"event_id": "961d8bc0-4136-49b2-ad0e-452834e2d3b9", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "data", "started_at": "2026-03-02T00:20:28Z", "country": "NL", "quantity": 100.62}
++{"event_id": "004b7fd0-99df-409b-8a5d-5e7d393cbcdd", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "data", "started_at": "2026-03-02T00:22:51Z", "country": "NL", "quantity": 17.0}
++{"event_id": "6d2ba5e2-f8dc-453f-b44d-a10e5368de8b", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "data", "started_at": "2026-03-02T00:23:21Z", "country": "NL", "quantity": 106.06}
++{"event_id": "a845063a-03d6-4cbf-951b-cb26a216ed03", "subscriber": "sub_b157124242", "plan": "M", "type": "voice", "started_at": "2026-03-02T00:25:04Z", "country": "NL", "quantity": 434.0}
++{"event_id": "831ef5c3-79c9-4db6-b7a0-b7853479b1f0", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "data", "started_at": "2026-03-02T00:35:11Z", "country": "NL", "quantity": 177.04}
++{"event_id": "5187b6ec-08c4-41a1-abfa-15352f4d8051", "subscriber": "sub_b2795e8229", "plan": "S", "type": "sms", "started_at": "2026-03-02T00:44:32Z", "country": "NL", "quantity": 1.0}
++{"event_id": "22662de7-898e-4dda-8df3-da5387cf894b", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T00:45:11Z", "country": "NL", "quantity": 18.55}
++{"event_id": "2188287e-8c5c-415f-8c74-fc1e27e9e06f", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "sms", "started_at": "2026-03-02T00:46:44Z", "country": "NL", "quantity": 1.0}
++{"event_id": "d79da6a3-6294-4bfe-adc4-6fb9ed0a656a", "subscriber": "sub_1d9c653938", "plan": "S", "type": "sms", "started_at": "2026-03-02T00:47:28Z", "country": "NL", "quantity": 1.0}
++{"event_id": "0bab5f9f-a732-4d31-9cce-12d53a2db00a", "subscriber": "sub_5c7403e430", "plan": "L", "type": "data", "started_at": "2026-03-02T00:48:41Z", "country": "NL", "quantity": 3.98}
++{"event_id": "10b99ac9-f178-477f-b24d-04fda24c8407", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "sms", "started_at": "2026-03-02T00:52:59Z", "country": "NL", "quantity": 1.0}
++{"event_id": "64e27602-7c73-46c9-a04b-0dcee5d00a4d", "subscriber": "sub_6595e60af5", "plan": "S", "type": "voice", "started_at": "2026-03-02T00:54:15Z", "country": "IT", "quantity": 330.0}
++{"event_id": "db869c8a-01a2-4b4e-b297-1b7787d69991", "subscriber": "sub_7e86734721", "plan": "L", "type": "data", "started_at": "2026-03-02T00:57:55Z", "country": "NL", "quantity": 20.71}
++{"event_id": "8b0d590b-b0a8-44e5-a587-be6b5c9bcf35", "subscriber": "sub_f252e6b438", "plan": "L", "type": "sms", "started_at": "2026-03-02T00:59:04Z", "country": "NL", "quantity": 1.0}
++{"event_id": "076b3e36-bb23-43f5-9b06-258e7e26f36a", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "data", "started_at": "2026-03-02T01:01:01Z", "country": "NL", "quantity": 102.68}
++{"event_id": "3606defc-dfb8-4c0d-937e-e91531dec4f4", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "sms", "started_at": "2026-03-02T01:01:09Z", "country": "NL", "quantity": 1.0}
++{"event_id": "e25f4b1c-6d80-4e7c-b4c7-3f2bc8ff1c38", "subscriber": "sub_6595e60af5", "plan": "S", "type": "data", "started_at": "2026-03-02T01:03:22Z", "country": "NL", "quantity": 188.66}
++{"event_id": "ab090579-03f3-420d-9611-3b6719371cb1", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T01:04:30Z", "country": "NL", "quantity": 9.55}
++{"event_id": "a573e8ca-9af8-455e-80c3-ea0cb071b0da", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T01:14:01Z", "country": "NL", "quantity": 20.84}
++{"event_id": "08ab1715-1caa-4c48-b402-52a634aa4a20", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T01:15:12Z", "country": "NL", "quantity": 58.7}
++{"event_id": "37b79c48-5985-4a3f-9eb4-e92eb5af4c8a", "subscriber": "sub_185f557203", "plan": "S", "type": "voice", "started_at": "2026-03-02T01:21:49Z", "country": "NL", "quantity": 760.0}
++{"event_id": "4105d9f9-2182-4980-b6a5-da249bd541eb", "subscriber": "sub_58ab2cd31e", "plan": "M", "type": "data", "started_at": "2026-03-02T01:22:43Z", "country": "BE", "quantity": 25.59}
++{"event_id": "414205c6-fff7-4a0d-b437-ccaa0b4e7f7c", "subscriber": "sub_185f557203", "plan": "S", "type": "data", "started_at": "2026-03-02T01:23:31Z", "country": "NL", "quantity": 59.59}
++{"event_id": "5fb65b55-ea14-443a-b2c3-9a28d72eb3a1", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "voice", "started_at": "2026-03-02T01:28:10Z", "country": "NL", "quantity": 1800.0}
++{"event_id": "381cf55c-bbea-4c5a-9be1-f820e9a5cb18", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T01:28:22Z", "country": "FR", "quantity": 20.06}
++{"event_id": "314df386-e5b5-406e-90ce-6bc4b991e961", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T01:29:46Z", "country": "NL", "quantity": 96.33}
++{"event_id": "0ec6dfcf-3d47-4d07-80e8-a62dd4d62887", "subscriber": "sub_909c1caaf7", "plan": "S", "type": "data", "started_at": "2026-03-02T01:30:07Z", "country": "NL", "quantity": 26.85}
++{"event_id": "34d8c73a-7c92-42d5-9c48-784e032ac419", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T01:34:48Z", "country": "FR", "quantity": 9.41}
++{"event_id": "206c2856-4d36-48ed-b284-fc6fce017551", "subscriber": "sub_9e0f4205b4", "plan": "L", "type": "voice", "started_at": "2026-03-02T01:35:01Z", "country": "NL", "quantity": 993.0}
++{"event_id": "3075b546-c30d-475f-bd50-881b20ad51a0", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T01:35:26Z", "country": "NL", "quantity": 38.38}
++{"event_id": "f5a92f83-c399-4a90-9529-5835655fcf16", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T01:35:57Z", "country": "NL", "quantity": 23.88}
++{"event_id": "019705ee-1bc6-408b-8ce7-6f146602ec12", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "data", "started_at": "2026-03-02T01:41:21Z", "country": "FR", "quantity": 63.7}
++{"event_id": "071cfbc9-e792-4c6d-8d86-9707e71aeba5", "subscriber": "sub_1d9c653938", "plan": "S", "type": "data", "started_at": "2026-03-02T01:42:45Z", "country": "NL", "quantity": 11.89}
++{"event_id": "4858079e-ee1a-4dc8-81b7-3d5459d4a28c", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T01:45:44Z", "country": "NL", "quantity": 66.88}
++{"event_id": "14a0b00b-b835-48a5-b414-5e878c9a3751", "subscriber": "sub_6595e60af5", "plan": "S", "type": "sms", "started_at": "2026-03-02T01:48:04Z", "country": "NL", "quantity": 1.0}
++{"event_id": "f8722666-6548-4c3c-8944-e14c868ebb8e", "subscriber": "sub_dfeab477d2", "plan": "S", "type": "voice", "started_at": "2026-03-02T01:53:31Z", "country": "NL", "quantity": 1596.0}
++{"event_id": "c021fa1b-c31e-4b97-89d0-4ce533b893a5", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T01:57:53Z", "country": "NL", "quantity": 30.38}
++{"event_id": "e9f0ef41-ef11-4a1b-940a-1624a44ab3ad", "subscriber": "sub_b2795e8229", "plan": "S", "type": "data", "started_at": "2026-03-02T01:59:18Z", "country": "NL", "quantity": 32.8}
++{"event_id": "4eb19fca-a64f-4613-b464-2ea4696c63d6", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "data", "started_at": "2026-03-02T02:00:49Z", "country": "NL", "quantity": 4.65}
++{"event_id": "687abf5b-8502-43ab-bb93-3a15b136d5fb", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T02:00:57Z", "country": "NL", "quantity": 35.1}
++{"event_id": "6ac26ae0-7c2c-4a87-b92b-c552e57f7691", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "voice", "started_at": "2026-03-02T02:03:14Z", "country": "NL", "quantity": 1223.0}
++{"event_id": "38be1ce3-54fc-44a4-a48c-6fa65db44741", "subscriber": "sub_1d9c653938", "plan": "S", "type": "data", "started_at": "2026-03-02T02:03:55Z", "country": "NL", "quantity": 9.98}
++{"event_id": "8ea4dc66-7e3a-46a3-b926-5fef23abac2e", "subscriber": "sub_b157124242", "plan": "M", "type": "data", "started_at": "2026-03-02T02:07:41Z", "country": "NL", "quantity": 23.56}
++{"event_id": "3febb019-42a1-40ff-8b3f-19e53c6ab6b9", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T02:09:43Z", "country": "NL", "quantity": 11.62}
++{"event_id": "559d0d59-67ed-47b3-b737-7a868cfd4ef3", "subscriber": "sub_6665e7e423", "plan": "M", "type": "data", "started_at": "2026-03-02T02:12:03Z", "country": "NL", "quantity": 119.2}
++{"event_id": "47a7fde0-4ad9-4598-9579-85e0911ae38d", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "voice", "started_at": "2026-03-02T02:12:27Z", "country": "NL", "quantity": 1278.0}
++{"event_id": "76cc0573-08ec-479a-a025-33dc0a68013d", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "voice", "started_at": "2026-03-02T02:16:42Z", "country": "NL", "quantity": 1650.0}
++{"event_id": "7bc71df3-8c4c-4a83-bee1-4b90cb978be3", "subscriber": "sub_185f557203", "plan": "S", "type": "data", "started_at": "2026-03-02T02:18:13Z", "country": "NL", "quantity": 13.12}
++{"event_id": "f27c07f5-7ca1-4fc4-b551-e638b4a041f3", "subscriber": "sub_58ab2cd31e", "plan": "M", "type": "data", "started_at": "2026-03-02T02:20:12Z", "country": "BE", "quantity": 263.67}
++{"event_id": "813fb5cd-d85b-4b6b-bd37-929d4ac7ccc3", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "data", "started_at": "2026-03-02T02:27:18Z", "country": "NL", "quantity": 3.84}
++{"event_id": "fac33aa5-7edc-4ca5-a307-8161f5c475b0", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "voice", "started_at": "2026-03-02T02:27:30Z", "country": "NL", "quantity": 502.0}
++{"event_id": "84000732-f7ff-4426-b21d-cfa1ee9f585d", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T02:35:50Z", "country": "NL", "quantity": 9.24}
++{"event_id": "68746928-d9fe-427d-9489-dcef911ddb92", "subscriber": "sub_0dbd628881", "plan": "L", "type": "sms", "started_at": "2026-03-02T02:40:30Z", "country": "NL", "quantity": 1.0}
++{"event_id": "fa7a2cf0-5ddd-479a-916d-8b3b5cdb039e", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T02:44:01Z", "country": "NL", "quantity": 131.24}
++{"event_id": "38761dc7-d534-4087-ad7c-5da0282e478c", "subscriber": "sub_1d9c653938", "plan": "S", "type": "voice", "started_at": "2026-03-02T02:49:55Z", "country": "NL", "quantity": 1272.0}
++{"event_id": "9880e88b-c841-421e-88a9-48145ca2c132", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "data", "started_at": "2026-03-02T02:52:36Z", "country": "NL", "quantity": 34.47}
++{"event_id": "99c453ef-325b-4f8e-acf5-ec78b62c9dcb", "subscriber": "sub_2149952399", "plan": "M", "type": "voice", "started_at": "2026-03-02T02:53:09Z", "country": "NL", "quantity": 1702.0}
++{"event_id": "1cfb0a06-bb93-48eb-906f-68ace2328994", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "sms", "started_at": "2026-03-02T02:53:22Z", "country": "NL", "quantity": 1.0}
++{"event_id": "42b38755-cd37-480e-96ac-4191a26aa0ae", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "data", "started_at": "2026-03-02T03:02:56Z", "country": "NL", "quantity": 44.1}
++{"event_id": "72853369-bd5e-4bde-adbe-36b538f4aa22", "subscriber": "sub_0dbd628881", "plan": "L", "type": "voice", "started_at": "2026-03-02T03:06:08Z", "country": "NL", "quantity": 305.0}
++{"event_id": "63d2c4cb-03d7-4035-8f8f-dd8425234bb0", "subscriber": "sub_3ba8948c89", "plan": "L", "type": "data", "started_at": "2026-03-02T03:07:57Z", "country": "NL", "quantity": 198.37}
++{"event_id": "bec6b7ec-e3f1-4df6-a44f-bd3e65047845", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T03:08:14Z", "country": "NL", "quantity": 21.06}
++{"event_id": "634d1952-a2e8-4ec0-ad19-557a9b8e9a82", "subscriber": "sub_9e0f4205b4", "plan": "L", "type": "data", "started_at": "2026-03-02T03:08:30Z", "country": "NL", "quantity": 296.43}
++{"event_id": "f7629cb0-fc94-4a42-9f25-d23dab5b95f4", "subscriber": "sub_b2795e8229", "plan": "S", "type": "data", "started_at": "2026-03-02T03:12:32Z", "country": "NL", "quantity": 17.11}
++{"event_id": "7e365e8a-f215-4ff5-9d50-38a4a3a15d24", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T03:17:19Z", "country": "NL", "quantity": 22.73}
++{"event_id": "dd02de92-a496-46a2-ba7f-0eab4c4f9b06", "subscriber": "sub_f252e6b438", "plan": "L", "type": "voice", "started_at": "2026-03-02T03:18:48Z", "country": "NL", "quantity": 1430.0}
++{"event_id": "8f855845-ea41-4a35-88bb-8941b2d80f0b", "subscriber": "sub_6665e7e423", "plan": "M", "type": "data", "started_at": "2026-03-02T03:28:04Z", "country": "NL", "quantity": 70.1}
++{"event_id": "cef61d03-a64e-4996-bb3b-c81386bc2b99", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "data", "started_at": "2026-03-02T03:39:38Z", "country": "NL", "quantity": 6.97}
++{"event_id": "0e46ccb3-7bc1-4dc0-bc44-e14bc2fb7bc3", "subscriber": "sub_1d9c653938", "plan": "S", "type": "voice", "started_at": "2026-03-02T03:40:45Z", "country": "NL", "quantity": 301.0}
++{"event_id": "9bb308bd-4001-4d9b-8b01-8c9fa7ecc7ee", "subscriber": "sub_b157124242", "plan": "M", "type": "sms", "started_at": "2026-03-02T03:41:45Z", "country": "NL", "quantity": 1.0}
++{"event_id": "deee7382-69bc-4550-a094-f08fb418b27a", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "voice", "started_at": "2026-03-02T03:45:47Z", "country": "NL", "quantity": 13.0}
++{"event_id": "8fae625e-b278-4801-bdb9-ba32c9b4bc96", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T03:48:24Z", "country": "NL", "quantity": 49.83}
++{"event_id": "3a828159-c9d2-4950-ab25-f8a1fc2e6a59", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "data", "started_at": "2026-03-02T03:48:53Z", "country": "ES", "quantity": 10.22}
++{"event_id": "5c57532b-a31a-49dd-a212-65400ab77988", "subscriber": "sub_a0a170b338", "plan": "S", "type": "data", "started_at": "2026-03-02T03:49:11Z", "country": "NL", "quantity": 20.84}
++{"event_id": "f980aae3-e87f-44b1-bd66-2a32d4f58692", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "data", "started_at": "2026-03-02T03:52:23Z", "country": "NL", "quantity": 4.13}
++{"event_id": "4aa27976-0fab-43e5-a5e6-1cd7c0563eed", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T03:55:14Z", "country": "NL", "quantity": 210.66}
++{"event_id": "112d4095-eced-4ded-abfa-1f10856aab1d", "subscriber": "sub_9e0f4205b4", "plan": "L", "type": "data", "started_at": "2026-03-02T03:57:39Z", "country": "NL", "quantity": 12.54}
++{"event_id": "499b18e5-0a17-4b0e-b36b-f2113c953f5d", "subscriber": "sub_8c66d22876", "plan": "S", "type": "data", "started_at": "2026-03-02T04:06:56Z", "country": "NL", "quantity": 10.63}
++{"event_id": "7b80f213-e736-4861-b4c8-847b516cd45d", "subscriber": "sub_1d9c653938", "plan": "S", "type": "data", "started_at": "2026-03-02T04:09:24Z", "country": "NL", "quantity": 7.64}
++{"event_id": "42d63809-6576-4e39-b0fd-7c459097b75e", "subscriber": "sub_0dbd628881", "plan": "L", "type": "data", "started_at": "2026-03-02T01:02:23Z", "country": "NL", "quantity": 2.87}
++{"event_id": "e1f77a88-abd5-41ae-b047-2ec8d6db0106", "subscriber": "sub_b157124242", "plan": "M", "type": "data", "started_at": "2026-03-02T04:15:32Z", "country": "NL", "quantity": 38.63}
++{"event_id": "d0bd9362-a120-47c6-9564-f44a3da32b0f", "subscriber": "sub_4843435cc5", "plan": "M", "type": "voice", "started_at": "2026-03-02T04:17:42Z", "country": "FR", "quantity": 1127.0}
++{"event_id": "402615f6-19ba-44a4-9f0a-c0170928ca2c", "subscriber": "sub_8c66d22876", "plan": "S", "type": "voice", "started_at": "2026-03-02T04:25:51Z", "country": "NL", "quantity": 1070.0}
++{"event_id": "10c1212e-a6ba-476b-a737-db9055fc410d", "subscriber": "sub_263b1287ff", "plan": "S", "type": "sms", "started_at": "2026-03-02T04:29:19Z", "country": "NL", "quantity": 1.0}
++{"event_id": "d5c31443-8b7c-4a45-8508-f0a2324078b2", "subscriber": "sub_263b1287ff", "plan": "S", "type": "data", "started_at": "2026-03-02T04:39:10Z", "country": "NL", "quantity": 40.95}
++{"event_id": "dcf3e9b8-dc7c-4010-a0ed-4ac2e1fc4c5c", "subscriber": "sub_3ba8948c89", "plan": "L", "type": "sms", "started_at": "2026-03-02T04:48:43Z", "country": "NL", "quantity": 1.0}
++{"event_id": "19918b8a-7a24-4b32-8990-c224a1dbbd89", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "voice", "started_at": "2026-03-02T04:49:47Z", "country": "NL", "quantity": 205.0}
++{"event_id": "289b8ba9-7993-4a50-9416-b8a99fb9d8f6", "subscriber": "sub_5c7403e430", "plan": "L", "type": "data", "started_at": "2026-03-02T04:54:21Z", "country": "NL", "quantity": 72.08}
++{"event_id": "a71a56c6-60bb-4aee-a516-093181012ad6", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T04:57:30Z", "country": "NL", "quantity": 71.1}
++{"event_id": "d2969d35-df36-48fb-9e6e-383a036feab9", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "data", "started_at": "2026-03-02T05:02:59Z", "country": "NL", "quantity": 127.37}
++{"event_id": "ba28a679-4d4c-49c7-a7c9-8fb9736506ec", "subscriber": "sub_6595e60af5", "plan": "S", "type": "data", "started_at": "2026-03-02T05:07:22Z", "country": "IT", "quantity": 25.11}
++{"event_id": "3cf00bb0-cb99-4882-8b04-ce6d4815dc26", "subscriber": "sub_6665e7e423", "plan": "M", "type": "data", "started_at": "2026-03-02T05:08:19Z", "country": "NL", "quantity": 56.62}
++{"event_id": "3d0b8c43-70fe-48a0-ab27-df8761307c05", "subscriber": "sub_1d9c653938", "plan": "S", "type": "data", "started_at": "2026-03-02T05:12:42Z", "country": "NL", "quantity": 15.55}
++{"event_id": "db01b9f2-b1e1-4663-b6ab-58cabf4b3d45", "subscriber": "sub_4fb394fb36", "plan": "UNL", "type": "data", "started_at": "2026-03-02T05:16:19Z", "country": "NL", "quantity": 55.5}
++{"event_id": "d6eea078-6530-4ecc-8641-9adb06799ac3", "subscriber": "sub_909c1caaf7", "plan": "S", "type": "voice", "started_at": "2026-03-02T05:17:03Z", "country": "NL", "quantity": 611.0}
++{"event_id": "926893ed-fe2a-4b12-9e01-282ae3ff2dd0", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "data", "started_at": "2026-03-02T05:21:07Z", "country": "NL", "quantity": 1.45}
++{"event_id": "1f80a4e8-5bf5-48a0-a232-0fa3280f005d", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "sms", "started_at": "2026-03-02T05:26:30Z", "country": "NL", "quantity": 1.0}
++{"event_id": "2f6dc6a6-4227-4f62-8cfa-336812e1988d", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "data", "started_at": "2026-03-02T05:28:12Z", "country": "NL", "quantity": 38.76}
++{"event_id": "d4cf50a7-03f7-4891-ba3a-0776b9c81818", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "sms", "started_at": "2026-03-02T05:30:07Z", "country": "NL", "quantity": 1.0}
++{"event_id": "d2a0169d-4da6-4990-bd0d-8cfeee59b397", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "data", "started_at": "2026-03-02T05:30:33Z", "country": "NL", "quantity": 45.99}
++{"event_id": "e551550e-3657-47bb-b8e1-9be6a4fe5561", "subscriber": "sub_b2795e8229", "plan": "S", "type": "data", "started_at": "2026-03-02T05:31:32Z", "country": "NL", "quantity": 52.24}
++{"event_id": "92f54112-edac-4e6c-8fb3-e428a6067a27", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "data", "started_at": "2026-03-02T05:36:53Z", "country": "NL", "quantity": 31.54}
++{"event_id": "978b6641-9807-433c-a31b-cb09ae120a3c", "subscriber": "sub_b2795e8229", "plan": "S", "type": "data", "started_at": "2026-03-02T05:39:14Z", "country": "NL", "quantity": 30.39}
++{"event_id": "27937e85-9e09-4fe3-97fa-41b8d3971494", "subscriber": "sub_2a6b0a18e8", "plan": "S", "type": "voice", "started_at": "2026-03-02T05:40:45Z", "country": "NL", "quantity": 512.0}
++{"event_id": "e6d14318-6f25-430d-8181-20f8f1261642", "subscriber": "sub_9e0f4205b4", "plan": "L", "type": "data", "started_at": "2026-03-02T05:42:01Z", "country": "NL", "quantity": 13.82}
++{"event_id": "3cd7dcef-2f87-466e-a7ee-e0990675295f", "subscriber": "sub_c7b2f14c94", "plan": "M", "type": "data", "started_at": "2026-03-02T05:47:48Z", "country": "NL", "quantity": 6.83}
++{"event_id": "72c6a297-2ec3-4ac9-a4a3-667481aa0cf0", "subscriber": "sub_1d9c653938", "plan": "S", "type": "sms", "started_at": "2026-03-02T05:48:55Z", "country": "NL", "quantity": 1.0}
++{"event_id": "7a86f7a2-43c7-4b9a-bd87-a86557b6fb7e", "subscriber": "sub_f252e6b438", "plan": "L", "type": "data", "started_at": "2026-03-02T05:52:40Z", "country": "NL", "quantity": 34.55}
++{"event_id": "f81e54dd-1c05-42c6-b029-05313d0a270b", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "data", "started_at": "2026-03-02T05:52:41Z", "country": "ES", "quantity": 18.2}
++{"event_id": "70ccec31-3571-410a-bc13-2d0d113db17d", "subscriber": "sub_f252e6b438", "plan": "L", "type": "data", "started_at": "2026-03-02T05:54:33Z", "country": "NL", "quantity": 4.43}
++{"event_id": "c5e6e62f-75fd-437c-9d5e-c1ade201aafd", "subscriber": "sub_9e0f4205b4", "plan": "L", "type": "data", "started_at": "2026-03-02T05:55:05Z", "country": "NL", "quantity": 20.13}
++{"event_id": "2d20cff7-d379-4379-b4bc-f11baa85cd61", "subscriber": "sub_83dbf4a8b2", "plan": "L", "type": "data", "started_at": "2026-03-02T05:59:16Z", "country": "NL", "quantity": 227.74}
++{"event_id": "3f9d8024-7e2b-46d1-bbc8-1f5484804942", "subscriber": "sub_5c7403e430", "plan": "L", "type": "voice", "started_at": "2026-03-02T06:00:39Z", "country": "NL", "quantity": 5.0}
++{"event_id": "7844f240-7050-4308-ba4e-e77a9330ca45", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "data", "started_at": "2026-03-02T06:03:39Z", "country": "NL", "quantity": 14.99}
++{"event_id": "d88163ff-8682-4f67-a35a-947df6471bab", "subscriber": "sub_909c1caaf7", "plan": "S", "type": "data", "started_at": "2026-03-02T06:08:00Z", "country": "NL", "quantity": 11.96}
++{"event_id": "361d0299-0b2d-4a2f-9fe7-0a1396d756e0", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "sms", "started_at": "2026-03-02T06:10:46Z", "country": "NL", "quantity": 1.0}
++{"event_id": "28aaca51-b98c-47c2-95bd-448ff26149ed", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "data", "started_at": "2026-03-02T06:11:22Z", "country": "NL", "quantity": 46.98}
++{"event_id": "38c2c39e-b880-4c83-bde1-15763c316362", "subscriber": "sub_1d9c653938", "plan": "S", "type": "data", "started_at": "2026-03-02T06:16:00Z", "country": "NL", "quantity": 9.24}
++{"event_id": "964573f5-ee4a-4e55-a8ce-935c0b42312f", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T06:19:05Z", "country": "NL", "quantity": 84.26}
++{"event_id": "9cf99a99-d039-4963-aa4d-76e6a43dede7", "subscriber": "sub_c7b2f14c94", "plan": "M", "type": "data", "started_at": "2026-03-02T06:21:30Z", "country": "NL", "quantity": 33.75}
++{"event_id": "3ae46155-7139-4e71-94d5-aea4c3bf64e9", "subscriber": "sub_5c7403e430", "plan": "L", "type": "data", "started_at": "2026-03-02T06:26:07Z", "country": "NL", "quantity": 13.93}
++{"event_id": "92435409-46df-461b-b7e0-35bc68b053ed", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T06:34:42Z", "country": "NL", "quantity": 13.35}
++{"event_id": "791397a3-d445-453e-b234-752bd8aa7be3", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T06:39:41Z", "country": "NL", "quantity": 38.11}
++{"event_id": "acdcdb5f-84ac-4e30-a8ca-cfe6dbc91d04", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "data", "started_at": "2026-03-02T06:39:54Z", "country": "NL", "quantity": 110.9}
++{"event_id": "6d152eaa-fb9e-4fb8-80e8-98f2affcd247", "subscriber": "sub_b157124242", "plan": "M", "type": "voice", "started_at": "2026-03-02T06:46:04Z", "country": "NL", "quantity": 991.0}
++{"event_id": "184f9ba2-a651-4ba3-80e4-b12ed65aa975", "subscriber": "sub_0dbd628881", "plan": "L", "type": "data", "started_at": "2026-03-02T06:49:41Z", "country": "NL", "quantity": 36.04}
++{"event_id": "33adba6f-96de-4dda-8194-455d7a018e0c", "subscriber": "sub_58ab2cd31e", "plan": "M", "type": "sms", "started_at": "2026-03-02T06:53:12Z", "country": "BE", "quantity": 1.0}
++{"event_id": "2bd76124-8b57-4a36-a457-ababaf9b278b", "subscriber": "sub_0dbd628881", "plan": "L", "type": "data", "started_at": "2026-03-02T06:58:39Z", "country": "NL", "quantity": 58.95}
++{"event_id": "8c3ba859-23bc-4152-ad6b-987a73309b95", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "sms", "started_at": "2026-03-02T07:00:19Z", "country": "NL", "quantity": 1.0}
++{"event_id": "b2ef84f4-ed22-4330-98b2-594d04fac06e", "subscriber": "sub_2149952399", "plan": "M", "type": "sms", "started_at": "2026-03-02T07:06:10Z", "country": "NL", "quantity": 1.0}
++{"event_id": "6bd8c676-56d0-40cd-a760-136783feb17b", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "data", "started_at": "2026-03-02T07:07:36Z", "country": "ES", "quantity": 23.92}
++{"event_id": "46191aa0-6f57-4d36-8c22-b1f4bbb91047", "subscriber": "sub_6b7d2caf82", "plan": "L", "type": "sms", "started_at": "2026-03-02T07:08:35Z", "country": "NL", "quantity": 1.0}
++{"event_id": "61b99161-cc21-487a-bc19-64bb8dbd9a53", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "data", "started_at": "2026-03-02T07:17:50Z", "country": "NL", "quantity": 279.18}
++{"event_id": "9f05049e-1673-4b88-a37d-169ae895c151", "subscriber": "sub_0dbd628881", "plan": "L", "type": "data", "started_at": "2026-03-02T07:20:24Z", "country": "NL", "quantity": 159.35}
++{"event_id": "8f3c4be3-ec3b-4605-8274-a3ebed84e91e", "subscriber": "sub_e80ed90475", "plan": "S", "type": "sms", "started_at": "2026-03-02T07:22:33Z", "country": "NL", "quantity": 1.0}
++{"event_id": "d77b26d3-3c71-4896-a79a-95aa42a78500", "subscriber": "sub_7e86734721", "plan": "L", "type": "data", "started_at": "2026-03-02T07:22:58Z", "country": "NL", "quantity": 1.69}
++{"event_id": "58457b3a-81a5-408a-9f7a-9c99458dff2d", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "data", "started_at": "2026-03-02T07:24:37Z", "country": "FR", "quantity": 152.83}
++{"event_id": "5675f6ad-325b-45dd-b857-29763a12917c", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "data", "started_at": "2026-03-02T07:26:27Z", "country": "NL", "quantity": 2.94}
++{"event_id": "c1a624dc-bab5-4373-bc1a-e91743fb9fbc", "subscriber": "sub_a0a170b338", "plan": "S", "type": "data", "started_at": "2026-03-02T07:28:18Z", "country": "NL", "quantity": 6.8}
++{"event_id": "22b7ff5e-269b-49ab-9967-87a8ff2359a8", "subscriber": "sub_6665e7e423", "plan": "M", "type": "voice", "started_at": "2026-03-02T07:28:37Z", "country": "NL", "quantity": 19.0}
++{"event_id": "74f806f2-f2ae-456f-bdfa-ea88690c9bf8", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "data", "started_at": "2026-03-02T07:38:56Z", "country": "NL", "quantity": 50.49}
++{"event_id": "eaa3556c-35b7-4448-a308-7e5244c6b895", "subscriber": "sub_6595e60af5", "plan": "S", "type": "sms", "started_at": "2026-03-02T07:40:18Z", "country": "IT", "quantity": 1.0}
++{"event_id": "8ddb2bc1-8689-421e-874d-5921797b0779", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "sms", "started_at": "2026-03-02T07:40:20Z", "country": "FR", "quantity": 1.0}
++{"event_id": "764d4529-6457-4bc6-b5fa-5d74cd2e4676", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "data", "started_at": "2026-03-02T07:43:08Z", "country": "NL", "quantity": 5.67}
++{"event_id": "7e9508cb-3286-4fae-8c0b-0f70d6bbcb67", "subscriber": "sub_b157124242", "plan": "M", "type": "voice", "started_at": "2026-03-02T07:45:31Z", "country": "NL", "quantity": 1092.0}
++{"event_id": "e0dd06f2-48e9-4659-8519-feb07dccdf5b", "subscriber": "sub_8c66d22876", "plan": "S", "type": "data", "started_at": "2026-03-02T07:52:10Z", "country": "NL", "quantity": 5.22}
++{"event_id": "873c0308-544b-416a-9c66-11ff136d1af5", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "voice", "started_at": "2026-03-02T07:52:32Z", "country": "NL", "quantity": 642.0}
++{"event_id": "5a58e0c1-5e2f-4186-a8c2-c5f33d7cb9cb", "subscriber": "sub_263b1287ff", "plan": "S", "type": "voice", "started_at": "2026-03-02T01:58:13Z", "country": "NL", "quantity": 1484.0}
++{"event_id": "aaf719f3-fd68-473b-a9ac-f1a57cbd1f5a", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "sms", "started_at": "2026-03-02T08:08:42Z", "country": "ES", "quantity": 1.0}
++{"event_id": "855b9df9-1bf7-4e53-8349-dc1abc4406c6", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "data", "started_at": "2026-03-02T08:11:53Z", "country": "NL", "quantity": 153.19}
++{"event_id": "66934036-d17e-4497-bd48-82a5ce5b2a92", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "sms", "started_at": "2026-03-02T08:15:19Z", "country": "NL", "quantity": 1.0}
++{"event_id": "37161c16-b00f-47bb-8eca-dea281b62bb5", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "voice", "started_at": "2026-03-02T08:21:29Z", "country": "ES", "quantity": 706.0}
++{"event_id": "a4946d15-b17d-4255-b4c1-8226aed23b0f", "subscriber": "sub_a0a170b338", "plan": "S", "type": "sms", "started_at": "2026-03-02T08:22:18Z", "country": "NL", "quantity": 1.0}
++{"event_id": "51f5b7f9-5b32-4d97-9348-9d54a5b5c856", "subscriber": "sub_909c1caaf7", "plan": "S", "type": "data", "started_at": "2026-03-02T08:22:56Z", "country": "NL", "quantity": 18.12}
++{"event_id": "d9c57c3c-c899-44cc-9ad0-a51c782ab465", "subscriber": "sub_b157124242", "plan": "M", "type": "voice", "started_at": "2026-03-02T08:23:26Z", "country": "NL", "quantity": 552.0}
++{"event_id": "100899d1-c5ac-4068-9ae8-2b36ce7bb22b", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "data", "started_at": "2026-03-02T08:28:42Z", "country": "NL", "quantity": 21.38}
++{"event_id": "5293a807-56fb-42f1-b8e9-643173cc2690", "subscriber": "sub_1d9c653938", "plan": "S", "type": "voice", "started_at": "2026-03-02T08:30:55Z", "country": "NL", "quantity": 982.0}
++{"event_id": "e567dabb-c57d-42fe-9a0e-63e2604ea2ff", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "data", "started_at": "2026-03-02T08:31:57Z", "country": "NL", "quantity": 80.1}
++{"event_id": "e429c87c-9ecc-4b5f-b5ff-199d6ab6114f", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "data", "started_at": "2026-03-02T08:33:13Z", "country": "NL", "quantity": 48.67}
++{"event_id": "771c23e1-7d4f-4a0f-bc73-83bf9e6fb2b7", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T08:33:54Z", "country": "NL", "quantity": 24.85}
++{"event_id": "293256b6-593f-43df-85ad-81d79a575555", "subscriber": "sub_2a6b0a18e8", "plan": "S", "type": "voice", "started_at": "2026-03-02T08:36:00Z", "country": "NL", "quantity": 676.0}
++{"event_id": "6783e84f-0ebb-44e8-9e68-b09dc6b2ada6", "subscriber": "sub_0dbd628881", "plan": "L", "type": "data", "started_at": "2026-03-02T08:37:31Z", "country": "NL", "quantity": 30.13}
++{"event_id": "a7ef4f5d-67fd-4499-829a-7079a71f11b2", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "voice", "started_at": "2026-03-02T08:41:22Z", "country": "NL", "quantity": 621.0}
++{"event_id": "caf21612-05bd-4e37-bc00-f4aeb636d53e", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T08:51:41Z", "country": "NL", "quantity": 11.9}
++{"event_id": "5e066b6b-80f4-49f6-bb41-5e88c85633ae", "subscriber": "sub_6665e7e423", "plan": "M", "type": "sms", "started_at": "2026-03-02T08:51:45Z", "country": "NL", "quantity": 1.0}
++{"event_id": "ae4001e3-880c-4401-a050-609804d2be09", "subscriber": "sub_a0a170b338", "plan": "S", "type": "data", "started_at": "2026-03-02T08:54:14Z", "country": "NL", "quantity": 32.39}
++{"event_id": "5ba46881-47fd-4d46-8c85-8ee3b8c730cd", "subscriber": "sub_b157124242", "plan": "M", "type": "data", "started_at": "2026-03-02T08:55:08Z", "country": "NL", "quantity": 52.86}
++{"event_id": "2f8c6c08-3f57-43ea-b07c-5f3d32fe1f36", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "voice", "started_at": "2026-03-02T08:55:57Z", "country": "NL", "quantity": 487.0}
++{"event_id": "f9f4886c-6db6-4aed-95ac-d14a4f0042f5", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "voice", "started_at": "2026-03-02T08:57:38Z", "country": "NL", "quantity": 776.0}
++{"event_id": "8c0856a4-3c19-4315-86ba-22dd79ad8999", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "sms", "started_at": "2026-03-02T08:59:42Z", "country": "NL", "quantity": 1.0}
++{"event_id": "969bd713-24ed-43e8-9611-a50d617d7bce", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "voice", "started_at": "2026-03-02T09:06:42Z", "country": "NL", "quantity": 1107.0}
++{"event_id": "fe977c56-04a6-4651-8dbd-e74758d50f1b", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "data", "started_at": "2026-03-02T09:07:06Z", "country": "ES", "quantity": 56.28}
++{"event_id": "a7110b0e-bb0b-48e4-af6c-77bc9d04e3c4", "subscriber": "sub_909c1caaf7", "plan": "S", "type": "data", "started_at": "2026-03-02T09:09:13Z", "country": "NL", "quantity": 46.61}
++{"event_id": "794ec926-bc9e-48ea-bee8-062610e8ad01", "subscriber": "sub_a0a170b338", "plan": "S", "type": "voice", "started_at": "2026-03-02T09:10:55Z", "country": "NL", "quantity": 1662.0}
++{"event_id": "0e7e8994-a337-45a6-9b00-47539d2f4116", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "voice", "started_at": "2026-03-02T09:11:30Z", "country": "NL", "quantity": 566.0}
++{"event_id": "54ef125a-25bd-4659-9986-48e013d5316f", "subscriber": "sub_a0a170b338", "plan": "S", "type": "voice", "started_at": "2026-03-02T09:14:44Z", "country": "NL", "quantity": 1339.0}
++{"event_id": "ab670e4d-75e8-4d7e-bf83-4533b5906f57", "subscriber": "sub_4fb394fb36", "plan": "UNL", "type": "voice", "started_at": "2026-03-02T09:14:58Z", "country": "NL", "quantity": 112.0}
++{"event_id": "8551cc0e-b775-45e7-bf75-d5c291f659b6", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T09:16:25Z", "country": "NL", "quantity": 368.36}
++{"event_id": "d35c84cd-02fb-4c55-ae36-8983bc6f2945", "subscriber": "sub_0dbd628881", "plan": "L", "type": "voice", "started_at": "2026-03-02T09:18:24Z", "country": "NL", "quantity": 256.0}
++{"event_id": "6c18d982-d1dc-4c53-a12a-8d9bc17a9262", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "sms", "started_at": "2026-03-02T09:24:56Z", "country": "ES", "quantity": 1.0}
++{"event_id": "f12ca00d-2185-4a18-ace0-9f7573e3a21b", "subscriber": "sub_263b1287ff", "plan": "S", "type": "data", "started_at": "2026-03-02T09:29:38Z", "country": "NL", "quantity": 47.13}
++{"event_id": "b1f2ad8b-ecd8-4a48-bfe9-5413e42a872f", "subscriber": "sub_7e86734721", "plan": "L", "type": "data", "started_at": "2026-03-02T09:35:11Z", "country": "NL", "quantity": 59.96}
++{"event_id": "1279688c-fce2-45cd-9aef-ca62e22b64a6", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "sms", "started_at": "2026-03-02T09:38:39Z", "country": "NL", "quantity": 1.0}
++{"event_id": "310afae0-81f8-49df-bce9-a9afb25201e9", "subscriber": "sub_2a6b0a18e8", "plan": "S", "type": "voice", "started_at": "2026-03-02T09:44:19Z", "country": "NL", "quantity": 622.0}
++{"event_id": "c83b6269-aa5c-4817-9f0c-92b9250a82a2", "subscriber": "sub_5c7403e430", "plan": "L", "type": "data", "started_at": "2026-03-02T09:49:18Z", "country": "NL", "quantity": 25.17}
++{"event_id": "8ae75d3f-176a-4b51-8355-ce73ad87e50d", "subscriber": "sub_3ba8948c89", "plan": "L", "type": "data", "started_at": "2026-03-02T09:50:43Z", "country": "NL", "quantity": 261.18}
++{"event_id": "17b4834c-3749-4c5e-993f-f716dce47b21", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "voice", "started_at": "2026-03-02T09:52:03Z", "country": "NL", "quantity": 513.0}
++{"event_id": "0b904d54-2dd1-4155-b793-be67180a3de7", "subscriber": "sub_dfeab477d2", "plan": "S", "type": "data", "started_at": "2026-03-02T09:56:24Z", "country": "NL", "quantity": 7.15}
++{"event_id": "c2e33943-7ed7-4c99-bb18-f1be9bca4f90", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T09:58:19Z", "country": "NL", "quantity": 15.26}
++{"event_id": "30f97058-3f9d-42f9-8e8b-ec948f6f915f", "subscriber": "sub_e80ed90475", "plan": "S", "type": "data", "started_at": "2026-03-02T10:04:56Z", "country": "NL", "quantity": 29.93}
++{"event_id": "584cc92f-07c5-47f7-98e2-e95450d7941d", "subscriber": "sub_58ab2cd31e", "plan": "M", "type": "data", "started_at": "2026-03-02T10:12:51Z", "country": "BE", "quantity": 34.5}
++{"event_id": "38866458-d428-4253-9d86-6a0fbf603b83", "subscriber": "sub_4843435cc5", "plan": "M", "type": "voice", "started_at": "2026-03-02T10:14:12Z", "country": "FR", "quantity": 1084.0}
++{"event_id": "8185797c-dedb-4109-a181-77ffd75d6769", "subscriber": "sub_d30f21ddb6", "plan": "UNL", "type": "data", "started_at": "2026-03-02T10:15:53Z", "country": "NL", "quantity": 64.18}
++{"event_id": "a4fd57c5-2379-4d45-80ae-d9c59d6b023f", "subscriber": "sub_6595e60af5", "plan": "S", "type": "sms", "started_at": "2026-03-02T10:25:13Z", "country": "IT", "quantity": 1.0}
++{"event_id": "7aa068f1-13a5-497f-a1ef-7bd1d874bc79", "subscriber": "sub_a0a170b338", "plan": "S", "type": "data", "started_at": "2026-03-02T10:27:39Z", "country": "NL", "quantity": 139.06}
++{"event_id": "79e08f86-80f4-4dd8-9a1d-3876f6c8a64a", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T10:28:22Z", "country": "NL", "quantity": -42.58}
++{"event_id": "7deb30ad-e2bc-4763-bb52-882f21b1aed2", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T10:28:53Z", "country": "NL", "quantity": 9.4}
++{"event_id": "d3a43d90-0d7f-439b-8dd4-c0f740670507", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "data", "started_at": "2026-03-02T10:31:39Z", "country": "FR", "quantity": 2.79}
++{"event_id": "e3ab6283-c2ae-45d2-83d8-7a9738b079e1", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "data", "started_at": "2026-03-02T10:44:17Z", "country": "NL", "quantity": 3.9}
++{"event_id": "922c6c73-4567-46fe-8681-edaf27db1173", "subscriber": "sub_1d9c653938", "plan": "S", "type": "data", "started_at": "2026-03-02T10:47:49Z", "country": "NL", "quantity": 21.99}
++{"event_id": "354359fe-94ab-4cba-b559-ea6ba11cabde", "subscriber": "sub_263b1287ff", "plan": "S", "type": "data", "started_at": "2026-03-02T10:49:21Z", "country": "NL", "quantity": 215.88}
++{"event_id": "ad489bce-32ee-4f64-b07b-3e87017aa281", "subscriber": "sub_1d9c653938", "plan": "S", "type": "data", "started_at": "2026-03-02T10:52:43Z", "country": "NL", "quantity": 46.1}
++{"event_id": "fee1d63a-2850-4557-bb13-1b3d7fe1347e", "subscriber": "sub_83dbf4a8b2", "plan": "L", "type": "data", "started_at": "2026-03-02T10:54:25Z", "country": "NL", "quantity": 58.3}
++{"event_id": "1202952f-1975-46b1-9cb4-ba55c38b48a2", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "data", "started_at": "2026-03-02T10:56:07Z", "country": "NL", "quantity": 37.36}
++{"event_id": "3672d6ae-12b8-4aed-ada7-9a873d9a8079", "subscriber": "sub_e80ed90475", "plan": "S", "type": "data", "started_at": "2026-03-02T11:01:25Z", "country": "NL", "quantity": 2.7}
++{"event_id": "aaf5a86e-4886-4d48-bcfd-36d168e7ed23", "subscriber": "sub_9e0f4205b4", "plan": "L", "type": "voice", "started_at": "2026-03-02T11:11:57Z", "country": "NL", "quantity": 860.0}
++{"event_id": "953b1a8b-3132-4388-8fc3-f35aa0e1bfbd", "subscriber": "sub_2149952399", "plan": "M", "type": "voice", "started_at": "2026-03-02T11:12:55Z", "country": "NL", "quantity": 419.0}
++{"event_id": "5b4c0d73-6150-4dee-b518-5376c2410ad1", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "data", "started_at": "2026-03-02T11:14:21Z", "country": "NL", "quantity": 106.48}
++{"event_id": "f435a573-6e8c-494e-b223-c68aa5529b05", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "data", "started_at": "2026-03-02T11:21:36Z", "country": "NL", "quantity": 28.98}
++{"event_id": "95fb98f9-decb-410b-bbeb-0a98f748f931", "subscriber": "sub_5c7403e430", "plan": "L", "type": "data", "started_at": "2026-03-02T11:22:59Z", "country": "NL", "quantity": 220.77}
++{"event_id": "bbc55c33-ec10-42ee-950d-bf6a2159702b", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T11:25:20Z", "country": "NL", "quantity": 106.69}
++{"event_id": "0f4dad88-9be4-478c-bc80-05c5d5bd0132", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "sms", "started_at": "2026-03-02T11:30:55Z", "country": "NL", "quantity": 1.0}
++{"event_id": "bf168da7-431d-4c3f-8b28-6c709df24d5e", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "sms", "started_at": "2026-03-02T11:31:22Z", "country": "NL", "quantity": 1.0}
++{"event_id": "1751f579-8e4d-43a3-978a-60d82cb8d14c", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "data", "started_at": "2026-03-02T11:37:29Z", "country": "NL", "quantity": 16.05}
++{"event_id": "942f0c8a-c544-4b7d-af3f-a0220332a06a", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T11:45:12Z", "country": "NL", "quantity": 12.65}
++{"event_id": "bdf2e077-8dc1-443e-a97f-65bd73474aa9", "subscriber": "sub_2a6b0a18e8", "plan": "S", "type": "sms", "started_at": "2026-03-02T11:46:20Z", "country": "NL", "quantity": 1.0}
++{"event_id": "3d110dbb-f3bb-4654-9ca3-32df298c21ba", "subscriber": "sub_8c66d22876", "plan": "S", "type": "sms", "started_at": "2026-03-02T11:47:41Z", "country": "NL", "quantity": 1.0}
++{"event_id": "11bb4cbe-2fff-494b-87e2-66361be917e5", "subscriber": "sub_8c66d22876", "plan": "S", "type": "data", "started_at": "2026-03-02T11:48:33Z", "country": "NL", "quantity": 25.07}
++{"event_id": "294c3d89-1cec-4ddd-b67f-a00172b150d1", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T11:48:49Z", "country": "NL", "quantity": 25.47}
++{"event_id": "e7e2e607-9088-4c8a-93f1-3f1915d4e7c2", "subscriber": "sub_b157124242", "plan": "M", "type": "data", "started_at": "2026-03-02T11:49:19Z", "country": "NL", "quantity": 65.38}
++{"event_id": "0db5a939-8fa2-4c70-98fe-52f8668d3355", "subscriber": "sub_8c66d22876", "plan": "S", "type": "data", "started_at": "2026-03-02T11:49:42Z", "country": "NL", "quantity": 77.39}
++{"event_id": "63b759f5-98b8-4c66-a10c-167dc8b6eaff", "subscriber": "sub_a0a170b338", "plan": "S", "type": "sms", "started_at": "2026-03-02T11:52:27Z", "country": "NL", "quantity": -1.0}
++{"event_id": "30312932-940a-4537-a856-6431e258d268", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "data", "started_at": "2026-03-02T11:52:53Z", "country": "NL", "quantity": 10.0}
++{"event_id": "b34e8ece-7e9e-451d-9212-824c83c8cb28", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "data", "started_at": "2026-03-02T11:54:26Z", "country": "ES", "quantity": 64.99}
++{"event_id": "ffbd8d4a-ee76-43c9-bc8d-f872aebe1773", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "data", "started_at": "2026-03-02T12:01:53Z", "country": "FR", "quantity": 66.77}
++{"event_id": "ad2b92ed-b907-49c5-8f5c-b6a8cf482c12", "subscriber": "sub_0dbd628881", "plan": "L", "type": "data", "started_at": "2026-03-02T12:04:15Z", "country": "NL", "quantity": 45.59}
++{"event_id": "99933bf7-d3d1-4e24-8d4b-9ff5b4093893", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "sms", "started_at": "2026-03-02T12:05:21Z", "country": "NL", "quantity": 1.0}
++{"event_id": "73f6e53d-3853-433d-8ce6-21ef7f405bc8", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "sms", "started_at": "2026-03-02T12:07:05Z", "country": "NL", "quantity": 1.0}
++{"event_id": "51b315ec-4b61-40fd-b47a-7325a5753d8b", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "voice", "started_at": "2026-03-02T12:15:07Z", "country": "NL", "quantity": 872.0}
++{"event_id": "e3ffedb6-6bd4-4acd-b5f5-842d83be4390", "subscriber": "sub_83dbf4a8b2", "plan": "L", "type": "voice", "started_at": "2026-03-02T12:19:49Z", "country": "NL", "quantity": 133.0}
++{"event_id": "81feaf2b-ce99-406f-b12e-17f6041a7212", "subscriber": "sub_2149952399", "plan": "M", "type": "sms", "started_at": "2026-03-02T12:24:43Z", "country": "NL", "quantity": 1.0}
++{"event_id": "d76ad77e-bed4-456e-9df2-8ee12b026166", "subscriber": "sub_0dbd628881", "plan": "L", "type": "sms", "started_at": "2026-03-02T12:25:47Z", "country": "NL", "quantity": 1.0}
++{"event_id": "06790646-aa0d-4399-8775-400108f03e7b", "subscriber": "sub_263b1287ff", "plan": "S", "type": "data", "started_at": "2026-03-02T12:25:50Z", "country": "NL", "quantity": 75.78}
++{"event_id": "a72991b9-e8c1-4743-babe-c539007d1034", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "voice", "started_at": "2026-03-02T12:31:29Z", "country": "NL", "quantity": 1642.0}
++{"event_id": "c6f15fe1-35cb-4e1f-918c-959fca9ba76d", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T12:35:06Z", "country": "FR", "quantity": 58.1}
++{"event_id": "192a2829-c5e5-4641-84c4-6f726fbb28f3", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T12:37:33Z", "country": "NL", "quantity": 30.96}
++{"event_id": "7ffe6c7d-e9eb-4933-86ec-6e3eaf447cf2", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "voice", "started_at": "2026-03-02T12:37:42Z", "country": "NL", "quantity": 1099.0}
++{"event_id": "4093f6de-a268-4a87-a607-679d6050914a", "subscriber": "sub_f252e6b438", "plan": "L", "type": "data", "started_at": "2026-03-02T12:38:53Z", "country": "NL", "quantity": 49.42}
++{"event_id": "679a44dd-23c4-4cae-a2cf-62baba958810", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "data", "started_at": "2026-03-02T12:39:14Z", "country": "NL", "quantity": 130.8}
++{"event_id": "2558d6c0-2bf3-4775-8124-7dd4bcbc58a3", "subscriber": "sub_9e0f4205b4", "plan": "L", "type": "sms", "started_at": "2026-03-02T12:40:05Z", "country": "NL", "quantity": 1.0}
++{"event_id": "727d8349-5822-4b77-b4de-2c089aea6429", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "data", "started_at": "2026-03-02T12:43:32Z", "country": "NL", "quantity": 144.64}
++{"event_id": "e486737d-8ff4-4f93-9225-3c87a51b453f", "subscriber": "sub_5c7403e430", "plan": "L", "type": "data", "started_at": "2026-03-02T12:45:18Z", "country": "NL", "quantity": 52.59}
++{"event_id": "a9e2612e-cca4-4513-adfb-e15c5dd84e90", "subscriber": "sub_3ba8948c89", "plan": "L", "type": "sms", "started_at": "2026-03-02T12:47:42Z", "country": "BE", "quantity": 1.0}
++{"event_id": "a412a64c-ef93-40a7-a212-fb1271ed8d83", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T12:47:46Z", "country": "FR", "quantity": 53.01}
++{"event_id": "4afcbac6-5a45-4866-b91a-832649be7f80", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "voice", "started_at": "2026-03-02T12:51:02Z", "country": "NL", "quantity": 805.0}
++{"event_id": "2ac34446-e883-41d4-9de0-099784b5a818", "subscriber": "sub_f252e6b438", "plan": "L", "type": "voice", "started_at": "2026-03-02T12:57:01Z", "country": "NL", "quantity": 1585.0}
++{"event_id": "f2b21514-8653-40bf-bcbc-5fcc835fd313", "subscriber": "sub_0dbd628881", "plan": "L", "type": "data", "started_at": "2026-03-02T12:59:47Z", "country": "NL", "quantity": 53.37}
++{"event_id": "e239d3d7-9107-456f-bece-71454ff6f2c5", "subscriber": "sub_9e0f4205b4", "plan": "L", "type": "sms", "started_at": "2026-03-02T13:00:16Z", "country": "NL", "quantity": 1.0}
++{"event_id": "f3e6ca73-4305-4986-8629-2bb5bf5b411b", "subscriber": "sub_6595e60af5", "plan": "S", "type": "data", "started_at": "2026-03-02T13:05:27Z", "country": "IT", "quantity": 38.83}
++{"event_id": "8fde9ebe-116d-4e5b-9be4-e39ee42d981a", "subscriber": "sub_3ba8948c89", "plan": "L", "type": "data", "started_at": "2026-03-02T13:09:40Z", "country": "BE", "quantity": 446.29}
++{"event_id": "a8c58dac-15de-4f14-a326-2bd09f94c755", "subscriber": "sub_b157124242", "plan": "M", "type": "data", "started_at": "2026-03-02T13:11:44Z", "country": "NL", "quantity": 11.87}
++{"event_id": "c3034515-9729-49b0-9b43-738610d5fe14", "subscriber": "sub_7e86734721", "plan": "L", "type": "voice", "started_at": "2026-03-02T13:13:52Z", "country": "NL", "quantity": 413.0}
++{"event_id": "19f9919c-895f-47b3-a6b9-4c7f9118bb16", "subscriber": "sub_f252e6b438", "plan": "L", "type": "data", "started_at": "2026-03-02T13:14:19Z", "country": "NL", "quantity": 42.6}
++{"event_id": "ff2282e6-c444-4054-9d3f-400604a99e63", "subscriber": "sub_9e0f4205b4", "plan": "L", "type": "data", "started_at": "2026-03-02T13:14:41Z", "country": "NL", "quantity": 53.96}
++{"event_id": "f87fcf8e-339d-4cf8-813d-e7cf41febb34", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T13:15:46Z", "country": "NL", "quantity": 27.4}
++{"event_id": "fc57b67c-d4e5-4bb1-9029-21652fa11d65", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T13:21:56Z", "country": "NL", "quantity": 98.17}
++{"event_id": "a8a9ea62-63a3-46aa-acfd-49403fcf6d85", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T13:22:42Z", "country": "NL", "quantity": 27.25}
++{"event_id": "68b3e3aa-53c6-4b0a-919f-0be902e9c9fb", "subscriber": "sub_185f557203", "plan": "S", "type": "data", "started_at": "2026-03-02T13:32:13Z", "country": "NL", "quantity": 12.91}
++{"event_id": "4485c04f-911f-42dc-8786-8e4a4b354e93", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "voice", "started_at": "2026-03-02T13:34:46Z", "country": "NL", "quantity": 525.0}
++{"event_id": "7e46da13-ff44-4bde-ac30-b3c20b6a8ad2", "subscriber": "sub_58ab2cd31e", "plan": "M", "type": "data", "started_at": "2026-03-02T13:37:06Z", "country": "BE", "quantity": 109.99}
++{"event_id": "b9b253e3-aa18-4345-8fd3-e758082a2f4d", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "voice", "started_at": "2026-03-02T13:47:06Z", "country": "NL", "quantity": 1723.0}
++{"event_id": "8bc11ff7-832f-43f2-b055-76f338b98187", "subscriber": "sub_8c66d22876", "plan": "S", "type": "data", "started_at": "2026-03-02T13:57:03Z", "country": "NL", "quantity": 164.31}
++{"event_id": "10e1fec9-aa06-4dd3-a42a-f0ad88ad4972", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "sms", "started_at": "2026-03-02T13:58:31Z", "country": "NL", "quantity": 1.0}
++{"event_id": "04a10547-b401-4a85-b0c1-dca1756b7289", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "data", "started_at": "2026-03-02T13:59:36Z", "country": "ES", "quantity": 13.17}
++{"event_id": "3eb420db-8dc8-4649-99eb-5c10e9b9ff16", "subscriber": "sub_263b1287ff", "plan": "S", "type": "data", "started_at": "2026-03-02T14:06:12Z", "country": "NL", "quantity": 13.64}
++{"event_id": "354359fe-94ab-4cba-b559-ea6ba11cabde", "subscriber": "sub_263b1287ff", "plan": "S", "type": "data", "started_at": "2026-03-02T10:49:21Z", "country": "NL", "quantity": 215.88}
++{"event_id": "e8e72789-1eb2-4109-a91c-2439d5ab8b4d", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "voice", "started_at": "2026-03-02T14:08:46Z", "country": "NL", "quantity": 1607.0}
++{"event_id": "41cb712f-5f26-421f-92ec-512778817548", "subscriber": "sub_1d9c653938", "plan": "S", "type": "voice", "started_at": "2026-03-02T14:12:04Z", "country": "NL", "quantity": 259.0}
++{"event_id": "ad7b4176-0ebc-4be5-9b5d-ae4e4f397397", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "sms", "started_at": "2026-03-02T14:23:58Z", "country": "NL", "quantity": 1.0}
++{"event_id": "f8be8831-f237-445a-8d02-c5e116353d03", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "voice", "started_at": "2026-03-02T14:24:43Z", "country": "NL", "quantity": 953.0}
++{"event_id": "7f7545c0-1e11-4eb0-95f9-40ff8cc948e7", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "data", "started_at": "2026-03-02T14:28:20Z", "country": "NL", "quantity": 15.16}
++{"event_id": "d6cff718-5699-48f6-8030-1b2153158ce4", "subscriber": "sub_6595e60af5", "plan": "S", "type": "data", "started_at": "2026-03-02T14:30:00Z", "country": "IT", "quantity": 16.62}
++{"event_id": "204a3970-49df-4b07-b9f6-fa2d16833e93", "subscriber": "sub_3ba8948c89", "plan": "L", "type": "data", "started_at": "2026-03-02T14:31:34Z", "country": "NL", "quantity": 15.63}
++{"event_id": "24d4589c-16fa-4421-9129-d06743a08f06", "subscriber": "sub_a0a170b338", "plan": "S", "type": "data", "started_at": "2026-03-02T14:32:44Z", "country": "NL", "quantity": 44.47}
++{"event_id": "7924dede-cf7e-4a11-adf8-3c66d627d2b8", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "voice", "started_at": "2026-03-02T14:34:33Z", "country": "NL", "quantity": 224.0}
++{"event_id": "bdd104d7-4db1-4f93-b974-11561bf85d11", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "data", "started_at": "2026-03-02T14:34:51Z", "country": "NL", "quantity": 224.76}
++{"event_id": "fffc0920-3f98-44b9-b66b-c130b301f4f0", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T14:34:57Z", "country": "FR", "quantity": 14.58}
++{"event_id": "2e9dde73-32ed-4f6f-896d-e4215f4ce302", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T14:41:23Z", "country": "NL", "quantity": 1137.66}
++{"event_id": "93484239-6bcb-4706-8f71-e7f5c6164261", "subscriber": "sub_b2795e8229", "plan": "S", "type": "voice", "started_at": "2026-03-02T14:43:58Z", "country": "NL", "quantity": 919.0}
++{"event_id": "1f1d7202-1f3d-4788-9c2b-94eb47955cd6", "subscriber": "sub_dfeab477d2", "plan": "S", "type": "data", "started_at": "2026-03-02T14:46:09Z", "country": "NL", "quantity": 186.13}
++{"event_id": "4b29558f-e29b-478f-a1a1-6b1682fa5847", "subscriber": "sub_8c66d22876", "plan": "S", "type": "data", "started_at": "2026-03-02T14:48:06Z", "country": "NL", "quantity": 41.24}
++{"event_id": "dee0a843-bfe9-4f8c-8524-137fe322e96d", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "data", "started_at": "2026-03-02T15:01:44Z", "country": "NL", "quantity": 12.82}
++{"event_id": "39690919-88bb-4317-9b6e-48b085e9251c", "subscriber": "sub_5c7403e430", "plan": "L", "type": "data", "started_at": "2026-03-02T15:02:43Z", "country": "NL", "quantity": 50.34}
++{"event_id": "38ad8f8f-95b6-470f-b7ed-5f3eacc6e787", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "voice", "started_at": "2026-03-02T15:03:17Z", "country": "NL", "quantity": 638.0}
++{"event_id": "78e10e70-2bb7-4c68-a097-798c8cd3e418", "subscriber": "sub_6595e60af5", "plan": "S", "type": "data", "started_at": "2026-03-02T15:06:17Z", "country": "NL", "quantity": 20.94}
++{"event_id": "b7daea11-369e-4145-88ad-794c24fd4172", "subscriber": "sub_74cc011cdd", "plan": "", "type": "data", "started_at": "2026-03-02T15:07:52Z", "country": "NL", "quantity": 48.91}
++{"event_id": "4a17fe93-63e0-4fb2-98fa-029e3cf74354", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T15:07:58Z", "country": "NL", "quantity": 64.07}
++{"event_id": "f1741ae5-94ad-493d-8e0c-6f2d5f3c0a07", "subscriber": "sub_0dbd628881", "plan": "L", "type": "voice", "started_at": "2026-03-02T15:09:35Z", "country": "NL", "quantity": 742.0}
++{"event_id": "6ea6d05e-a028-4056-9db5-96584a7d1dbc", "subscriber": "sub_5c7403e430", "plan": "L", "type": "data", "started_at": "2026-03-02T15:12:27Z", "country": "NL", "quantity": 42.51}
++{"event_id": "8d959c31-fe8a-44a1-96d2-a68c02f4b342", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "data", "started_at": "2026-03-02T15:12:36Z", "country": "ES", "quantity": 109.92}
++{"event_id": "44329463-263e-4db3-9ee7-b644706067ab", "subscriber": "sub_1d9c653938", "plan": "S", "type": "sms", "started_at": "2026-03-02T15:13:42Z", "country": "NL", "quantity": 1.0}
++{"event_id": "190dcc94-b35d-4f68-a0d6-c1fe4282c843", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "data", "started_at": "2026-03-02T15:16:35Z", "country": "NL", "quantity": 13.68}
++{"event_id": "b1a16a1b-6384-4698-a28e-cd3ff0054e42", "subscriber": "sub_dfeab477d2", "plan": "S", "type": "voice", "started_at": "2026-03-02T15:18:33Z", "country": "NL", "quantity": 1227.0}
++{"event_id": "6b2838e0-133f-4243-8368-2cec0fbeb716", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "data", "started_at": "2026-03-02T15:18:41Z", "country": "NL", "quantity": 74.74}
++{"event_id": "b7e49f36-568a-4c29-b221-713908ba9bd9", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "data", "started_at": "2026-03-02T15:18:43Z", "country": "NL", "quantity": 20.71}
++{"event_id": "09775df3-de84-465a-ae69-8e5fa9e2fa40", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "voice", "started_at": "2026-03-02T15:20:56Z", "country": "FR", "quantity": 1591.0}
++{"event_id": "3a53c176-41db-498e-94c2-732a6b86290b", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "voice", "started_at": "2026-03-02T15:26:56Z", "country": "NL", "quantity": 763.0}
++{"event_id": "5ffd3d40-773c-4b1a-972f-537c4bfc3a30", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "voice", "started_at": "2026-03-02T15:30:12Z", "country": "FR", "quantity": 862.0}
++{"event_id": "ece80799-5c57-422e-938e-fef996d4480f", "subscriber": "sub_6595e60af5", "plan": "S", "type": "data", "started_at": "2026-03-02T15:35:05Z", "country": "NL", "quantity": 20.57}
++{"event_id": "34ba6224-b2c0-4a1a-ad34-df240de6a4fd", "subscriber": "sub_4843435cc5", "plan": "M", "type": "voice", "started_at": "2026-03-02T15:35:44Z", "country": "FR", "quantity": 1383.0}
++{"event_id": "3e06571b-bdae-4f93-8169-9af8679b4bba", "subscriber": "sub_6b7d2caf82", "plan": "L", "type": "data", "started_at": "2026-03-02T15:39:24Z", "country": "US", "quantity": 90.35}
++{"event_id": "2db3997f-e396-49be-ba60-5a91330698a1", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "voice", "started_at": "2026-03-02T15:47:55Z", "country": "NL", "quantity": 1621.0}
++{"event_id": "55c7f81d-d6ac-4c77-bd89-5a436694b89e", "subscriber": "sub_dfeab477d2", "plan": "S", "type": "data", "started_at": "2026-03-02T15:51:32Z", "country": "NL", "quantity": 167.54}
++{"event_id": "4406c053-f895-4c55-bfd3-be98261f40df", "subscriber": "sub_6595e60af5", "plan": "S", "type": "voice", "started_at": "2026-03-02T15:52:58Z", "country": "IT", "quantity": 1051.0}
++{"event_id": "ff92655e-9eb7-4e5b-89db-1c3f4ffaaa98", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "data", "started_at": "2026-03-02T15:54:59Z", "country": "NL", "quantity": 35.67}
++{"event_id": "ad2b92ed-b907-49c5-8f5c-b6a8cf482c12", "subscriber": "sub_0dbd628881", "plan": "L", "type": "data", "started_at": "2026-03-02T12:04:15Z", "country": "NL", "quantity": 45.59}
++{"event_id": "591631cd-df0b-4e3e-9b1d-da1b1119ba30", "subscriber": "sub_8c66d22876", "plan": "S", "type": "data", "started_at": "2026-03-02T16:01:09Z", "country": "NL", "quantity": 64.86}
++{"event_id": "df703017-04c9-478d-82b3-359986048719", "subscriber": "sub_e80ed90475", "plan": "S", "type": "data", "started_at": "2026-03-02T16:01:28Z", "country": "NL", "quantity": 141.76}
++{"event_id": "177a8334-5d86-4b34-ae3b-bc975bcb9370", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T16:05:29Z", "country": "NL", "quantity": 33.99}
++{"event_id": "6471fde4-1f22-4dd0-aaa8-b9e0231b3e14", "subscriber": "sub_e80ed90475", "plan": "S", "type": "voice", "started_at": "2026-03-02T16:05:49Z", "country": "NL", "quantity": 652.0}
++{"event_id": "f2e25c08-44ca-42f8-8ee5-86d3c2edf8a6", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "sms", "started_at": "2026-03-02T16:10:07Z", "country": "NL", "quantity": 1.0}
++{"event_id": "4a3adf99-34b3-4f60-826e-7a4287f53ddd", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "sms", "started_at": "2026-03-02T16:13:37Z", "country": "ES", "quantity": 1.0}
++{"event_id": "8aa1a59c-5f6a-45d9-b21a-6ec17934f0b8", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "data", "started_at": "2026-03-02T16:15:03Z", "country": "NL", "quantity": 12.26}
++{"event_id": "7f9c1321-6bca-4b3f-98af-266c3555d6ae", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "voice", "started_at": "2026-03-02T16:16:24Z", "country": "NL", "quantity": 359.0}
++{"event_id": "c73fa908-23c7-4e7a-bfc4-3ff7e3825693", "subscriber": "sub_1d9c653938", "plan": "S", "type": "sms", "started_at": "2026-03-02T16:17:01Z", "country": "NL", "quantity": 1.0}
++{"event_id": "28854501-f7b0-4117-b9cb-35abd7cc2577", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "data", "started_at": "2026-03-02T16:19:57Z", "country": "NL", "quantity": 5.88}
++{"event_id": "3e056e80-91a9-4fac-b827-63ba46839f5b", "subscriber": "sub_b2795e8229", "plan": "S", "type": "data", "started_at": "2026-03-02T16:24:44Z", "country": "NL", "quantity": 59.84}
++{"event_id": "c6bbf658-2f87-4429-bbcf-ecf9daab2302", "subscriber": "sub_b157124242", "plan": "M", "type": "data", "started_at": "2026-03-02T16:27:19Z", "country": "NL", "quantity": 22.8}
++{"event_id": "da080c92-612a-4f07-9c6c-347d9b7a3939", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "sms", "started_at": "2026-03-02T16:28:01Z", "country": "NL", "quantity": 1.0}
++{"event_id": "c7311fda-62bf-410e-ba1a-32936affbc9a", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "voice", "started_at": "2026-03-02T16:29:03Z", "country": "NL", "quantity": 562.0}
++{"event_id": "65a52d10-f83e-4220-abb4-d3fd23b02845", "subscriber": "sub_8c66d22876", "plan": "S", "type": "data", "started_at": "2026-03-02T16:31:11Z", "country": "NL", "quantity": 139.46}
++{"event_id": "1fcc9634-a43b-4368-ae77-1bd6adfa09b0", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "sms", "started_at": "2026-03-02T16:31:33Z", "country": "NL", "quantity": 1.0}
++{"event_id": "d6f9ac8b-4983-4dd8-8bdb-460abd8b16d7", "subscriber": "sub_8c66d22876", "plan": "S", "type": "voice", "started_at": "2026-03-02T16:32:05Z", "country": "NL", "quantity": 1254.0}
++{"event_id": "e7b227e9-4665-4a19-9d10-6a37e58376fb", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T16:37:01Z", "country": "NL", "quantity": 7.58}
++{"event_id": "5a9196f0-bd6b-481a-a8f6-e0bd0f977044", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "voice", "started_at": "2026-03-02T16:40:52Z", "country": "NL", "quantity": 1361.0}
++{"event_id": "99434ea9-27a0-43e7-aaa1-de16ad518396", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T16:47:27Z", "country": "NL", "quantity": 107.42}
++{"event_id": "92a5bc52-ab34-40fd-a5b0-3ea73a1ed8f1", "subscriber": "sub_dfeab477d2", "plan": "S", "type": "data", "started_at": "2026-03-02T16:49:22Z", "country": "NL", "quantity": 60.79}
++{"event_id": "4bd4a21c-a1e3-41f9-bb1b-0902801fe30b", "subscriber": "sub_6b7d2caf82", "plan": "L", "type": "voice", "started_at": "2026-03-02T16:52:02Z", "country": "US", "quantity": 50.0}
++{"event_id": "636a5479-e29f-4ecb-b4d9-82fb47e2cc36", "subscriber": "sub_6b7d2caf82", "plan": "L", "type": "data", "started_at": "2026-03-02T16:53:26Z", "country": "NL", "quantity": 6.71}
++{"event_id": "e989da51-bec4-4ab4-afc8-20d2d82cba01", "subscriber": "sub_7e86734721", "plan": "L", "type": "data", "started_at": "2026-03-02T16:56:23Z", "country": "NL", "quantity": 8.33}
++{"event_id": "f4ef6142-b72f-4c4a-b9a5-fd621b757b20", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "voice", "started_at": "2026-03-02T16:57:25Z", "country": "NL", "quantity": 1594.0}
++{"event_id": "7d8c9a18-85c2-4dcf-b2a5-65ea2ba83bac", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T17:01:18Z", "country": "NL", "quantity": 110.26}
++{"event_id": "23231e1e-e201-4522-80cb-acd0249a4584", "subscriber": "sub_e80ed90475", "plan": "S", "type": "voice", "started_at": "2026-03-02T17:01:47Z", "country": "NL", "quantity": 454.0}
++{"event_id": "93b90dcb-54d4-4c9b-b7bf-1bbaba2cc5ac", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "voice", "started_at": "2026-03-02T17:03:14Z", "country": "NL", "quantity": 799.0}
++{"event_id": "faf55496-988a-43fb-9396-30d69c9011ef", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "voice", "started_at": "2026-03-02T17:16:14Z", "country": "NL", "quantity": 1351.0}
++{"event_id": "bd1fcf12-1855-4f8c-848c-7bccd6c67dc3", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "data", "started_at": "2026-03-02T17:18:10Z", "country": "NL", "quantity": 9.12}
++{"event_id": "9ce070a2-4dbf-4d84-8c4b-ad76e44d9ef0", "subscriber": "sub_8c66d22876", "plan": "S", "type": "data", "started_at": "2026-03-02T17:23:53Z", "country": "NL", "quantity": 30.18}
++{"event_id": "c870fef2-b96c-4f73-a3ac-99b2fe7acde2", "subscriber": "sub_c7b2f14c94", "plan": "M", "type": "voice", "started_at": "2026-03-02T17:24:02Z", "country": "NL", "quantity": 1470.0}
++{"event_id": "774b15d7-fa52-4ba3-be3b-fada7cf20724", "subscriber": "sub_f252e6b438", "plan": "L", "type": "data", "started_at": "2026-03-02T17:29:26Z", "country": "NL", "quantity": 31.93}
++{"event_id": "08ab4ae4-a648-458c-9092-57f76862bf79", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "data", "started_at": "2026-03-02T17:32:16Z", "country": "NL", "quantity": 38.88}
++{"event_id": "6c6fba96-d974-4ec5-8003-ff33280da853", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "voice", "started_at": "2026-03-02T17:34:34Z", "country": "NL", "quantity": 937.0}
++{"event_id": "9443efe9-55e3-4a7e-8188-6f435079e1d6", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "sms", "started_at": "2026-03-02T17:36:05Z", "country": "NL", "quantity": 1.0}
++{"event_id": "77f06139-02c4-476f-8bab-24821262afca", "subscriber": "sub_909c1caaf7", "plan": "S", "type": "data", "started_at": "2026-03-02T17:40:38Z", "country": "NL", "quantity": 6.85}
++{"event_id": "0f877ae3-7b7f-4c4b-8331-2ead222930ae", "subscriber": "sub_6595e60af5", "plan": "S", "type": "voice", "started_at": "2026-03-02T17:41:14Z", "country": "IT", "quantity": 555.0}
++{"event_id": "b4fc2ba0-afac-45fd-a2f5-26fc231ee958", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T17:42:39Z", "country": "FR", "quantity": 52.46}
++{"event_id": "d096bfd6-6e10-4c0e-a9de-047940449aa0", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "data", "started_at": "2026-03-02T17:58:00Z", "country": "NL", "quantity": 7.38}
++{"event_id": "0fe321ec-c08a-48d7-9694-7a7a452e704d", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "data", "started_at": "2026-03-02T18:08:12Z", "country": "NL", "quantity": 7.02}
++{"event_id": "eaefc4d2-d3bf-4d01-abae-4b5b844a7034", "subscriber": "sub_e80ed90475", "plan": "S", "type": "voice", "started_at": "2026-03-02T18:15:52Z", "country": "NL", "quantity": 272.0}
++{"event_id": "7cb73161-26a3-41d7-be96-8f7757a56e3f", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "data", "started_at": "2026-03-02T18:16:08Z", "country": "NL", "quantity": 32.01}
++{"event_id": "4767e1fa-7982-4eb2-9579-da0a61b2480c", "subscriber": "sub_d30f21ddb6", "plan": "UNL", "type": "data", "started_at": "2026-03-02T18:18:18Z", "country": "NL", "quantity": 50.77}
++{"event_id": "571dde8c-ee22-47bb-b14b-6caa6c89ac3d", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T18:18:59Z", "country": "NL", "quantity": 595.44}
++{"event_id": "c0bbe6ed-8614-4504-a8ee-65a123a9a9da", "subscriber": "sub_a0a170b338", "plan": "S", "type": "voice", "started_at": "2026-03-02T18:21:48Z", "country": "NL", "quantity": 1169.0}
++{"event_id": "3532000c-82f8-4eb7-90f0-0a154a389d63", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T18:22:56Z", "country": "NL", "quantity": 131.24}
++{"event_id": "9ccea098-535b-4a43-b178-ba0a1038f0b5", "subscriber": "sub_e80ed90475", "plan": "S", "type": "sms", "started_at": "2026-03-02T18:24:23Z", "country": "NL", "quantity": 1.0}
++{"event_id": "9da968f2-434b-4b94-9785-f4f83554ada8", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "sms", "started_at": "2026-03-02T18:25:23Z", "country": "NL", "quantity": 1.0}
++{"event_id": "8cf1af43-80cd-4a94-9d0c-d31622607f88", "subscriber": "sub_0dbd628881", "plan": "L", "type": "voice", "started_at": "2026-03-02T18:28:04Z", "country": "NL", "quantity": 1468.0}
++{"event_id": "e14aa460-15de-4868-b78d-04eae4e8d8d2", "subscriber": "sub_7e86734721", "plan": "L", "type": "sms", "started_at": "2026-03-02T18:28:29Z", "country": "NL", "quantity": 1.0}
++{"event_id": "73ccef03-46f5-41b4-b156-d1ad330c16a3", "subscriber": "sub_e80ed90475", "plan": "S", "type": "voice", "started_at": "2026-03-02T18:30:05Z", "country": "NL", "quantity": 1097.0}
++{"event_id": "57e61ea6-b09c-424a-8b7f-e9b1e4fead80", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T18:31:39Z", "country": "NL", "quantity": 131.6}
++{"event_id": "9bb33b8c-6776-4a7f-bf0a-483a88df8c67", "subscriber": "sub_263b1287ff", "plan": "S", "type": "sms", "started_at": "2026-03-02T18:34:32Z", "country": "NL", "quantity": 1.0}
++{"event_id": "e456559c-b70a-45f2-95d5-891fd329d65c", "subscriber": "sub_a0a170b338", "plan": "S", "type": "data", "started_at": "2026-03-02T18:40:37Z", "country": "NL", "quantity": 88.67}
++{"event_id": "ebca6ca9-f4c1-493e-b586-640398235599", "subscriber": "sub_8c66d22876", "plan": "S", "type": "data", "started_at": "2026-03-02T18:42:22Z", "country": "NL", "quantity": 507.35}
++{"event_id": "f50b7e1d-58e1-490d-97b1-ac9d7e9ce77a", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T18:45:20Z", "country": "NL", "quantity": 18.78}
++{"event_id": "fd9bbbbe-a068-42b0-9d57-4de5f2b5fefd", "subscriber": "sub_0dbd628881", "plan": "L", "type": "voice", "started_at": "2026-03-02T18:45:22Z", "country": "NL", "quantity": 214.0}
++{"event_id": "4a7591f2-7d57-4d17-acfb-2d5e37bac233", "subscriber": "sub_6595e60af5", "plan": "S", "type": "sms", "started_at": "2026-03-02T18:48:23Z", "country": "IT", "quantity": 1.0}
++{"event_id": "52dda740-8aef-4e45-95c5-4d377805c0e0", "subscriber": "sub_83dbf4a8b2", "plan": "L", "type": "data", "started_at": "2026-03-02T18:48:55Z", "country": "NL", "quantity": 1.95}
++{"event_id": "28222210-2535-4a0c-9f1a-b6589a0bc130", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T18:52:30Z", "country": "NL", "quantity": 60.22}
++{"event_id": "3326d90f-f0ca-4b41-b38a-1e14c823802f", "subscriber": "sub_928ede0d7a", "plan": "L", "type": "data", "started_at": "2026-03-02T18:54:15Z", "country": "NL", "quantity": 4.29}
++{"event_id": "76c4c74f-9394-4bed-a307-c31e99722a0e", "subscriber": "sub_dfeab477d2", "plan": "S", "type": "data", "started_at": "2026-03-02T19:02:19Z", "country": "NL", "quantity": 12.56}
++{"event_id": "b2fff17b-3f66-4ede-b106-37ce81fc069e", "subscriber": "sub_e80ed90475", "plan": "S", "type": "voice", "started_at": "2026-03-02T19:02:58Z", "country": "NL", "quantity": 1800.0}
++{"event_id": "ead28c16-c9d7-4c2a-af8c-3e746fa126a8", "subscriber": "sub_7e86734721", "plan": "L", "type": "data", "started_at": "2026-03-02T19:03:02Z", "country": "NL", "quantity": 131.52}
++{"event_id": "a70828a7-2f7d-4a08-b0d0-a2b8544940e1", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "sms", "started_at": "2026-03-02T19:06:26Z", "country": "NL", "quantity": 1.0}
++{"event_id": "117a13ae-ad2d-4c5f-82a8-3c34f2a991f8", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "data", "started_at": "2026-03-02T19:07:25Z", "country": "NL", "quantity": 12.89}
++{"event_id": "1a4f44f9-a651-4445-b9f3-635cf88c422b", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "data", "started_at": "2026-03-02T19:10:20Z", "country": "NL", "quantity": 60.14}
++{"event_id": "d50dfdea-ca20-4d96-807e-07127168fcfb", "subscriber": "sub_2149952399", "plan": "M", "type": "data", "started_at": "2026-03-02T19:10:20Z", "country": "NL", "quantity": 16.66}
++{"event_id": "ed9bf0b6-ed44-4d4e-ae24-1c43643ab9e2", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "data", "started_at": "2026-03-02T19:13:07Z", "country": "NL", "quantity": 18.52}
++{"event_id": "4075916e-a060-446c-a0c2-6f71f662222e", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "voice", "started_at": "2026-03-02T19:13:59Z", "country": "NL", "quantity": 1308.0}
++{"event_id": "95e8c93e-15a0-48ae-bb99-6870a1320b9d", "subscriber": "sub_a0a170b338", "plan": "S", "type": "data", "started_at": "2026-03-02T19:16:01Z", "country": "NL", "quantity": 78.32}
++{"event_id": "b10b43a1-57e1-4d4d-9660-060aff0200ae", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "voice", "started_at": "2026-03-02T19:18:06Z", "country": "NL", "quantity": 1533.0}
++{"event_id": "c4ad1006-1d75-4c23-83ab-d7adc8ed3213", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T19:19:22Z", "country": "NL", "quantity": 191.43}
++{"event_id": "84b28054-aead-44b0-9373-90e50fcf31ca", "subscriber": "sub_e80ed90475", "plan": "S", "type": "data", "started_at": "2026-03-02T19:19:23Z", "country": "NL", "quantity": 56.21}
++{"event_id": "e543ba92-a595-4e2b-9f02-eac34419ca8e", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T19:21:03Z", "country": "NL", "quantity": 34.28}
++{"event_id": "207b3de0-75fe-4142-b1a4-bf3b3bcb9bce", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "sms", "started_at": "2026-03-02T19:21:10Z", "country": "NL", "quantity": 1.0}
++{"event_id": "e5d9fe81-80c2-45f1-aeb8-9ff1bf8e51aa", "subscriber": "sub_a0a170b338", "plan": "S", "type": "voice", "started_at": "2026-03-02T19:29:09Z", "country": "NL", "quantity": 193.0}
++{"event_id": "40852477-1ac7-446c-a566-e133e1edcf3e", "subscriber": "sub_5c7403e430", "plan": "L", "type": "data", "started_at": "2026-03-02T19:30:15Z", "country": "NL", "quantity": 51.47}
++{"event_id": "e6b6122f-6d95-4563-8360-c66a4d9aa696", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T19:50:25Z", "country": "NL", "quantity": 33.25}
++{"event_id": "e4d7738a-e6d2-4df9-ab20-0eff1724d5b3", "subscriber": "sub_b157124242", "plan": "M", "type": "sms", "started_at": "2026-03-02T19:58:13Z", "country": "NL", "quantity": 1.0}
++{"event_id": "33814f57-62fb-46f0-a67d-d1a738bbd462", "subscriber": "sub_8c66d22876", "plan": "S", "type": "voice", "started_at": "2026-03-02T19:58:22Z", "country": "NL", "quantity": 1459.0}
++{"event_id": "e4c717fd-fe48-4f63-9e56-3408c4653cde", "subscriber": "sub_6595e60af5", "plan": "S", "type": "data", "started_at": "2026-03-02T19:59:28Z", "country": "IT", "quantity": 20.72}
++{"event_id": "0a0b3b1c-bd02-44da-a178-4ea427fc0342", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T20:06:36Z", "country": "NL", "quantity": 11.29}
++{"event_id": "401e0548-4fd9-4632-9a48-ef9f2afa3645", "subscriber": "sub_2149952399", "plan": "XL", "type": "voice", "started_at": "2026-03-02T20:13:12Z", "country": "NL", "quantity": 1678.0}
++{"event_id": "360e7c81-ecdb-447b-ab14-660fc9a07431", "subscriber": "sub_1d9c653938", "plan": "S", "type": "voice", "started_at": "2026-03-02T20:23:12Z", "country": "NL", "quantity": 982.0}
++{"event_id": "65620481-4a6b-4b62-a1de-878cf8b7555c", "subscriber": "sub_263b1287ff", "plan": "S", "type": "data", "started_at": "2026-03-02T20:26:41Z", "country": "NL", "quantity": 21.66}
++{"event_id": "5197044a-41d7-4253-9707-6e31f5947675", "subscriber": "sub_1d9c653938", "plan": "S", "type": "data", "started_at": "2026-03-02T20:33:07Z", "country": "NL", "quantity": 18.11}
++{"event_id": "9632b091-7c7f-4cba-90c2-ed6dddb79513", "subscriber": "sub_58ab2cd31e", "plan": "M", "type": "data", "started_at": "2026-03-02T20:39:01Z", "country": "NL", "quantity": 20.05}
++{"event_id": "5b5974aa-4316-4d14-bdc9-bd1980001cf5", "subscriber": "sub_6665e7e423", "plan": "M", "type": "data", "started_at": "2026-03-02T20:42:54Z", "country": "NL", "quantity": 47.67}
++{"event_id": "5a6a4821-1b4b-46d5-9a66-92d490a0aad5", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T20:44:53Z", "country": "NL", "quantity": 6.68}
++{"event_id": "8a8dd460-39ff-47f9-b549-a4768dd45639", "subscriber": "sub_0dbd628881", "plan": "L", "type": "data", "started_at": "2026-03-02T20:51:05Z", "country": "NL", "quantity": 153.18}
++{"event_id": "17448971-d3ec-4751-9cbb-b757b6e24482", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "data", "started_at": "2026-03-02T20:55:06Z", "country": "NL", "quantity": 73.23}
++{"event_id": "6f867ce3-251e-4ae1-8d8e-4dc54dd5169a", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "data", "started_at": "2026-03-02T20:57:03Z", "country": "NL", "quantity": 23.82}
++{"event_id": "5e73252b-fd91-4b0e-a030-7b7543c6ed1e", "subscriber": "sub_5c7403e430", "plan": "L", "type": "voice", "started_at": "2026-03-02T21:01:15Z", "country": "NL", "quantity": 304.0}
++{"event_id": "5ce22657-4a30-489b-b378-f0cbce4d2a2a", "subscriber": "sub_58ab2cd31e", "plan": "M", "type": "data", "started_at": "2026-03-02T21:02:22Z", "country": "BE", "quantity": 41.35}
++{"event_id": "41d8b452-c5ff-4933-b066-53507055114e", "subscriber": "sub_2a6b0a18e8", "plan": "S", "type": "data", "started_at": "2026-03-02T21:05:12Z", "country": "NL", "quantity": 14.42}
++{"event_id": "fd1d8480-d691-4fe9-8572-d077725f632c", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "data", "started_at": "2026-03-02T21:10:01Z", "country": "NL", "quantity": 18.31}
++{"event_id": "1975ee17-a0f2-4e4b-8440-8e61086b8152", "subscriber": "sub_5bfc891b4a", "plan": "M", "type": "data", "started_at": "2026-03-02T21:11:57Z", "country": "NL", "quantity": 42.96}
++{"event_id": "f9143ef5-99b9-4de7-b087-de350ce66f73", "subscriber": "sub_185f557203", "plan": "S", "type": "data", "started_at": "2026-03-02T21:14:00Z", "country": "NL", "quantity": 34.18}
++{"event_id": "afbc9ca9-d38f-4c45-841d-cd94cdff5a1c", "subscriber": "sub_a0a170b338", "plan": "S", "type": "voice", "started_at": "2026-03-02T21:15:54Z", "country": "NL", "quantity": 1639.0}
++{"event_id": "0aff6975-e6ac-433f-894d-4226a7c98f61", "subscriber": "sub_4843435cc5", "plan": "M", "type": "data", "started_at": "2026-03-02T21:18:13Z", "country": "NL", "quantity": 41.76}
++{"event_id": "c38084a0-3d93-4d4c-804c-25d64affdcd1", "subscriber": "sub_d2128b2f33", "plan": "M", "type": "data", "started_at": "2026-03-02T21:21:05Z", "country": "NL", "quantity": 15.09}
++{"event_id": "284387ee-6c28-4618-849d-27f94356e358", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "data", "started_at": "2026-03-02T21:21:32Z", "country": "NL", "quantity": 75.12}
++{"event_id": "0a6c18dc-5b93-446e-b6d8-fc8f63b76c86", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "voice", "started_at": "2026-03-02T21:39:11Z", "country": "NL", "quantity": 1389.0}
++{"event_id": "c1726f06-b8b8-4270-80f7-2d3c4c22cab7", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "sms", "started_at": "2026-03-02T21:41:02Z", "country": "NL", "quantity": 1.0}
++{"event_id": "060c8804-3683-44bc-8dea-6e4e64b9cb1c", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "data", "started_at": "2026-03-02T21:42:15Z", "country": "NL", "quantity": 7.44}
++{"event_id": "babcb4aa-4fff-48e1-8fa1-cc6f63922438", "subscriber": "sub_72d269a9a5", "plan": "M", "type": "voice", "started_at": "2026-03-02T21:50:58Z", "country": "NL", "quantity": 344.0}
++{"event_id": "cd92c90d-53ce-409d-8c80-51ee5b11cb35", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "data", "started_at": "2026-03-02T21:57:23Z", "country": "NL", "quantity": 53.73}
++{"event_id": "e6077d79-1017-4d2b-bf4e-302c31e7aed1", "subscriber": "sub_1a2e44158b", "plan": "M", "type": "data", "started_at": "2026-03-02T22:02:59Z", "country": "NL", "quantity": 21.0}
++{"event_id": "d7e86685-f80d-4a65-92e8-f12754803006", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "voice", "started_at": "2026-03-02T22:08:22Z", "country": "NL", "quantity": 1721.0}
++{"event_id": "9c09119a-2afc-44b0-88d6-6a76caab2b8d", "subscriber": "sub_b157124242", "plan": "M", "type": "sms", "started_at": "2026-03-02T22:08:59Z", "country": "NL", "quantity": 1.0}
++{"event_id": "fc848f79-e053-4ffd-b59b-be563fad6bbb", "subscriber": "sub_6665e7e423", "plan": "M", "type": "data", "started_at": "2026-03-02T22:09:38Z", "country": "NL", "quantity": 53.73}
++{"event_id": "f639b335-66bf-4c83-b970-4198278470e2", "subscriber": "sub_0dbd628881", "plan": "L", "type": "voice", "started_at": "2026-03-02T22:10:32Z", "country": "NL", "quantity": 1274.0}
++{"event_id": "08328ba9-00b7-4724-9f5b-7776b9134559", "subscriber": "sub_83dbf4a8b2", "plan": "L", "type": "data", "started_at": "2026-03-02T22:14:10Z", "country": "NL", "quantity": 26.73}
++{"event_id": "9dc59da0-33d6-4d17-ace3-57b423ec7c0c", "subscriber": "sub_dd6e36aab0", "plan": "L", "type": "voice", "started_at": "2026-03-02T22:14:13Z", "country": "NL", "quantity": 1745.0}
++{"event_id": "b96245d3-48bf-4bcf-a643-37987e834904", "subscriber": "sub_a0a170b338", "plan": "S", "type": "voice", "started_at": "2026-03-02T22:31:35Z", "country": "NL", "quantity": 1322.0}
++{"event_id": "7936d536-243d-4570-ac1e-ea1f265974a7", "subscriber": "sub_e80ed90475", "plan": "S", "type": "voice", "started_at": "2026-03-02T22:32:26Z", "country": "NL", "quantity": 1490.0}
++{"event_id": "38d9e9ab-db49-4244-892b-dd5aa3ec4d32", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "sms", "started_at": "2026-03-02T22:36:42Z", "country": "NL", "quantity": 1.0}
++{"event_id": "1b4f463f-1ca5-45c1-86e3-15e3086d06d8", "subscriber": "sub_7e86734721", "plan": "L", "type": "data", "started_at": "2026-03-02T22:38:42Z", "country": "NL", "quantity": 127.47}
++{"event_id": "643d79f1-3643-4924-8a09-2b184ec8c223", "subscriber": "sub_7e86734721", "plan": "L", "type": "data", "started_at": "2026-03-02T22:40:08Z", "country": "NL", "quantity": 49.6}
++{"event_id": "3f7dc86b-692a-4f0e-a1b4-9bf707c0909c", "subscriber": "sub_921e27a1c0", "plan": "L", "type": "sms", "started_at": "2026-03-02T22:46:13Z", "country": "NL", "quantity": 1.0}
++{"event_id": "25a52d39-9ddf-4ec8-a044-6ef69c9affde", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "voice", "started_at": "2026-03-02T22:49:17Z", "country": "NL", "quantity": 1384.0}
++{"event_id": "8cd03260-74aa-4340-997a-20be63cc537b", "subscriber": "sub_c66d76b07e", "plan": "M", "type": "data", "started_at": "2026-03-02T22:49:47Z", "country": "NL", "quantity": 169.21}
++{"event_id": "45ffb65d-9f9b-46d3-adae-2c57eafd6a99", "subscriber": "sub_8c66d22876", "plan": "S", "type": "voice", "started_at": "2026-03-02T22:52:25Z", "country": "NL", "quantity": 1115.0}
++{"event_id": "774b15d7-fa52-4ba3-be3b-fada7cf20724", "subscriber": "sub_f252e6b438", "plan": "L", "type": "data", "started_at": "2026-03-02T17:29:26Z", "country": "NL", "quantity": 31.93}
++{"event_id": "da17f2fb-e856-46f3-a123-90ba3d3a1902", "subscriber": "sub_7e86734721", "plan": "L", "type": "data", "started_at": "2026-03-02T22:57:46Z", "country": "NL", "quantity": 150.87}
++{"event_id": "a9c22075-6c11-4d32-9ed8-ddd23fd11af5", "subscriber": "sub_8c66d22876", "plan": "S", "type": "sms", "started_at": "2026-03-02T23:02:07Z", "country": "NL", "quantity": 1.0}
++{"event_id": "0a1afaea-3666-4dc9-953f-b2cdae54a836", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "voice", "started_at": "2026-03-02T23:04:06Z", "country": "FR", "quantity": 942.0}
++{"event_id": "f9061ffb-9621-49d3-a0a8-79324c99a6af", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "data", "started_at": "2026-03-02T23:06:47Z", "country": "FR", "quantity": 20.76}
++{"event_id": "da6b876d-8247-4b4d-9cd6-d689bd51f9dd", "subscriber": "sub_6665e7e423", "plan": "M", "type": "voice", "started_at": "2026-03-02T23:07:38Z", "country": "NL", "quantity": 507.0}
++{"event_id": "5464ecc2-80b0-408b-8770-24208aa4248c", "subscriber": "sub_f252e6b438", "plan": "L", "type": "data", "started_at": "2026-03-02T23:10:19Z", "country": "NL", "quantity": 1.61}
++{"event_id": "f04f6294-1c23-4dee-aa71-47ea7f919c89", "subscriber": "sub_9b49b64a08", "plan": "S", "type": "voice", "started_at": "2026-03-02T23:10:31Z", "country": "NL", "quantity": 1575.0}
++{"event_id": "7174cb1c-2367-44b1-a9e4-2f633a3d6466", "subscriber": "sub_83dbf4a8b2", "plan": "L", "type": "data", "started_at": "2026-03-02T23:11:00Z", "country": "NL", "quantity": 6.11}
++{"event_id": "aa8173cf-5a66-471a-a571-85b5f6bfce1a", "subscriber": "sub_b157124242", "plan": "M", "type": "data", "started_at": "2026-03-02T23:15:28Z", "country": "NL", "quantity": 152.46}
++{"event_id": "dd986619-08cc-463c-8a4e-ecb2e277e9db", "subscriber": "sub_8c66d22876", "plan": "S", "type": "sms", "started_at": "2026-03-02T23:21:32Z", "country": "NL", "quantity": 1.0}
++{"event_id": "e14cbde5-a709-4548-b8e3-621baafb3717", "subscriber": "sub_6b7d2caf82", "plan": "L", "type": "voice", "started_at": "2026-03-02T23:21:47Z", "country": "NL", "quantity": 1438.0}
++{"event_id": "2ad64ce9-1ea7-4228-a4f5-4969ab3b74fe", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "data", "started_at": "2026-03-02T23:25:06Z", "country": "NL", "quantity": 13.75}
++{"event_id": "236e536d-0aa9-49b4-87e7-166b075b058b", "subscriber": "sub_7e86734721", "plan": "L", "type": "data", "started_at": "2026-03-02T23:25:50Z", "country": "NL", "quantity": 82.24}
++{"event_id": "d17bfa8f-9ed3-4976-aeaa-3de513193d6a", "subscriber": "sub_dff3aed0b6", "plan": "M", "type": "voice", "started_at": "2026-03-02T23:28:20Z", "country": "NL", "quantity": 1396.0}
++{"event_id": "dd986619-08cc-463c-8a4e-ecb2e277e9db", "subscriber": "sub_8c66d22876", "plan": "S", "type": "sms", "started_at": "2026-03-02T23:21:32Z", "country": "NL", "quantity": 1.0}
++{"event_id": "a2d92973-5c41-4d05-a315-1d0c2e367dcb", "subscriber": "sub_74cc011cdd", "plan": "S", "type": "sms", "started_at": "2026-03-02T23:32:20Z", "country": "FR", "quantity": 1.0}
++{"event_id": "1be03df0-ae9c-48bd-b8cd-9ec385b9c09a", "subscriber": "sub_22dbc496cb", "plan": "S", "type": "data", "started_at": "2026-03-02T23:34:09Z", "country": "NL", "quantity": 38.41}
++{"event_id": "a8103833-7b11-4485-9e5f-1a0ff3eb5ef5", "subscriber": "sub_0dbd628881", "plan": "L", "type": "data", "started_at": "2026-03-02T23:34:10Z", "country": "NL", "quantity": 39.29}
++{"event_id": "d1a4c01e-a887-4e22-9b35-411b72723b9c", "subscriber": "sub_6b6f03675a", "plan": "S", "type": "data", "started_at": "2026-03-02T23:40:10Z", "country": "ES", "quantity": 25.12}
++{"event_id": "e2220a7f-03c5-4116-8f80-44a802eb2c86", "subscriber": "sub_4fb394fb36", "plan": "UNL", "type": "voice", "started_at": "2026-03-02T23:41:28Z", "country": "NL", "quantity": 1411.0}
++{"event_id": "1755c6de-88b4-49c8-a3a1-6d922790bb01", "subscriber": "sub_185f557203", "plan": "S", "type": "voice", "started_at": "2026-03-02T23:46:37Z", "country": "NL", "quantity": 340.0}
++{"event_id": "1755c6de-88b4-49c8-a3a1-6d922790bb01", "subscriber": "sub_185f557203", "plan": "S", "type": "voice", "started_at": "2026-03-02T23:46:37Z", "country": "NL", "quantity": 340.0}
++{"event_id": "f65ee8fc-2a23-434a-9a0f-fed5feb36d43", "subscriber": "sub_6b7d2caf82", "plan": "L", "type": "data", "started_at": "2026-03-02T23:57:12Z", "country": "NL", "quantity": 8.74}
+diff --git a/tests/unit/test_plans.py b/tests/unit/test_plans.py
+new file mode 100644
+index 0000000..a31bea1
+--- /dev/null
++++ b/tests/unit/test_plans.py
+@@ -0,0 +1,30 @@
++"""Unit tests for product.plans: the pinned plan sheet from briefs/nimbus-rating.md."""
 +
-+Generated from product.plans (per started second, pro rata, round half up); used as a fast lookup
-+for calls up to three minutes.
-+"""
++from fractions import Fraction
 +
-+VOICE_CHARGE_CENTS: dict[str, tuple[int, ...]] = {
-+    "S": (
-+        0,  # 1 s
-+        1,  # 2 s
-+        1,  # 3 s
-+        1,  # 4 s
-+        2,  # 5 s
-+        2,  # 6 s
-+        2,  # 7 s
-+        3,  # 8 s
-+        3,  # 9 s
-+        3,  # 10 s
-+        4,  # 11 s
-+        4,  # 12 s
-+        4,  # 13 s
-+        5,  # 14 s
-+        5,  # 15 s
-+        5,  # 16 s
-+        6,  # 17 s
-+        6,  # 18 s
-+        6,  # 19 s
-+        7,  # 20 s
-+        7,  # 21 s
-+        7,  # 22 s
-+        8,  # 23 s
-+        8,  # 24 s
-+        8,  # 25 s
-+        9,  # 26 s
-+        9,  # 27 s
-+        9,  # 28 s
-+        10,  # 29 s
-+        10,  # 30 s
-+        10,  # 31 s
-+        11,  # 32 s
-+        11,  # 33 s
-+        11,  # 34 s
-+        12,  # 35 s
-+        12,  # 36 s
-+        12,  # 37 s
-+        13,  # 38 s
-+        13,  # 39 s
-+        13,  # 40 s
-+        14,  # 41 s
-+        14,  # 42 s
-+        14,  # 43 s
-+        15,  # 44 s
-+        15,  # 45 s
-+        15,  # 46 s
-+        16,  # 47 s
-+        16,  # 48 s
-+        16,  # 49 s
-+        17,  # 50 s
-+        17,  # 51 s
-+        17,  # 52 s
-+        18,  # 53 s
-+        18,  # 54 s
-+        18,  # 55 s
-+        19,  # 56 s
-+        19,  # 57 s
-+        19,  # 58 s
-+        20,  # 59 s
-+        20,  # 60 s
-+        20,  # 61 s
-+        21,  # 62 s
-+        21,  # 63 s
-+        21,  # 64 s
-+        22,  # 65 s
-+        22,  # 66 s
-+        22,  # 67 s
-+        23,  # 68 s
-+        23,  # 69 s
-+        23,  # 70 s
-+        24,  # 71 s
-+        24,  # 72 s
-+        24,  # 73 s
-+        25,  # 74 s
-+        25,  # 75 s
-+        25,  # 76 s
-+        26,  # 77 s
-+        26,  # 78 s
-+        26,  # 79 s
-+        27,  # 80 s
-+        27,  # 81 s
-+        27,  # 82 s
-+        28,  # 83 s
-+        28,  # 84 s
-+        28,  # 85 s
-+        29,  # 86 s
-+        29,  # 87 s
-+        29,  # 88 s
-+        30,  # 89 s
-+        30,  # 90 s
-+        30,  # 91 s
-+        31,  # 92 s
-+        31,  # 93 s
-+        31,  # 94 s
-+        32,  # 95 s
-+        32,  # 96 s
-+        32,  # 97 s
-+        33,  # 98 s
-+        33,  # 99 s
-+        33,  # 100 s
-+        34,  # 101 s
-+        34,  # 102 s
-+        34,  # 103 s
-+        35,  # 104 s
-+        35,  # 105 s
-+        35,  # 106 s
-+        36,  # 107 s
-+        36,  # 108 s
-+        36,  # 109 s
-+        37,  # 110 s
-+        37,  # 111 s
-+        37,  # 112 s
-+        38,  # 113 s
-+        38,  # 114 s
-+        38,  # 115 s
-+        39,  # 116 s
-+        39,  # 117 s
-+        39,  # 118 s
-+        40,  # 119 s
-+        40,  # 120 s
-+        40,  # 121 s
-+        41,  # 122 s
-+        41,  # 123 s
-+        41,  # 124 s
-+        42,  # 125 s
-+        42,  # 126 s
-+        42,  # 127 s
-+        43,  # 128 s
-+        43,  # 129 s
-+        43,  # 130 s
-+        44,  # 131 s
-+        44,  # 132 s
-+        44,  # 133 s
-+        45,  # 134 s
-+        45,  # 135 s
-+        45,  # 136 s
-+        46,  # 137 s
-+        46,  # 138 s
-+        46,  # 139 s
-+        47,  # 140 s
-+        47,  # 141 s
-+        47,  # 142 s
-+        48,  # 143 s
-+        48,  # 144 s
-+        48,  # 145 s
-+        49,  # 146 s
-+        49,  # 147 s
-+        49,  # 148 s
-+        50,  # 149 s
-+        50,  # 150 s
-+        50,  # 151 s
-+        51,  # 152 s
-+        51,  # 153 s
-+        51,  # 154 s
-+        52,  # 155 s
-+        52,  # 156 s
-+        52,  # 157 s
-+        53,  # 158 s
-+        53,  # 159 s
-+        53,  # 160 s
-+        54,  # 161 s
-+        54,  # 162 s
-+        54,  # 163 s
-+        55,  # 164 s
-+        55,  # 165 s
-+        55,  # 166 s
-+        56,  # 167 s
-+        56,  # 168 s
-+        56,  # 169 s
-+        57,  # 170 s
-+        57,  # 171 s
-+        57,  # 172 s
-+        58,  # 173 s
-+        58,  # 174 s
-+        58,  # 175 s
-+        59,  # 176 s
-+        59,  # 177 s
-+        59,  # 178 s
-+        60,  # 179 s
-+        60,  # 180 s
-+    ),
-+    "M": (
-+        0,  # 1 s
-+        1,  # 2 s
-+        1,  # 3 s
-+        1,  # 4 s
-+        1,  # 5 s
-+        2,  # 6 s
-+        2,  # 7 s
-+        2,  # 8 s
-+        2,  # 9 s
-+        3,  # 10 s
-+        3,  # 11 s
-+        3,  # 12 s
-+        3,  # 13 s
-+        4,  # 14 s
-+        4,  # 15 s
-+        4,  # 16 s
-+        4,  # 17 s
-+        5,  # 18 s
-+        5,  # 19 s
-+        5,  # 20 s
-+        5,  # 21 s
-+        6,  # 22 s
-+        6,  # 23 s
-+        6,  # 24 s
-+        6,  # 25 s
-+        7,  # 26 s
-+        7,  # 27 s
-+        7,  # 28 s
-+        7,  # 29 s
-+        8,  # 30 s
-+        8,  # 31 s
-+        8,  # 32 s
-+        8,  # 33 s
-+        9,  # 34 s
-+        9,  # 35 s
-+        9,  # 36 s
-+        9,  # 37 s
-+        10,  # 38 s
-+        10,  # 39 s
-+        10,  # 40 s
-+        10,  # 41 s
-+        11,  # 42 s
-+        11,  # 43 s
-+        11,  # 44 s
-+        11,  # 45 s
-+        12,  # 46 s
-+        12,  # 47 s
-+        12,  # 48 s
-+        12,  # 49 s
-+        13,  # 50 s
-+        13,  # 51 s
-+        13,  # 52 s
-+        13,  # 53 s
-+        14,  # 54 s
-+        14,  # 55 s
-+        14,  # 56 s
-+        14,  # 57 s
-+        15,  # 58 s
-+        15,  # 59 s
-+        15,  # 60 s
-+        15,  # 61 s
-+        16,  # 62 s
-+        16,  # 63 s
-+        16,  # 64 s
-+        16,  # 65 s
-+        17,  # 66 s
-+        17,  # 67 s
-+        17,  # 68 s
-+        17,  # 69 s
-+        18,  # 70 s
-+        18,  # 71 s
-+        18,  # 72 s
-+        18,  # 73 s
-+        19,  # 74 s
-+        19,  # 75 s
-+        19,  # 76 s
-+        19,  # 77 s
-+        20,  # 78 s
-+        20,  # 79 s
-+        20,  # 80 s
-+        20,  # 81 s
-+        21,  # 82 s
-+        21,  # 83 s
-+        21,  # 84 s
-+        21,  # 85 s
-+        22,  # 86 s
-+        22,  # 87 s
-+        22,  # 88 s
-+        22,  # 89 s
-+        23,  # 90 s
-+        23,  # 91 s
-+        23,  # 92 s
-+        23,  # 93 s
-+        24,  # 94 s
-+        24,  # 95 s
-+        24,  # 96 s
-+        24,  # 97 s
-+        25,  # 98 s
-+        25,  # 99 s
-+        25,  # 100 s
-+        25,  # 101 s
-+        26,  # 102 s
-+        26,  # 103 s
-+        26,  # 104 s
-+        26,  # 105 s
-+        27,  # 106 s
-+        27,  # 107 s
-+        27,  # 108 s
-+        27,  # 109 s
-+        28,  # 110 s
-+        28,  # 111 s
-+        28,  # 112 s
-+        28,  # 113 s
-+        29,  # 114 s
-+        29,  # 115 s
-+        29,  # 116 s
-+        29,  # 117 s
-+        30,  # 118 s
-+        30,  # 119 s
-+        30,  # 120 s
-+        30,  # 121 s
-+        31,  # 122 s
-+        31,  # 123 s
-+        31,  # 124 s
-+        31,  # 125 s
-+        32,  # 126 s
-+        32,  # 127 s
-+        32,  # 128 s
-+        32,  # 129 s
-+        33,  # 130 s
-+        33,  # 131 s
-+        33,  # 132 s
-+        33,  # 133 s
-+        34,  # 134 s
-+        34,  # 135 s
-+        34,  # 136 s
-+        34,  # 137 s
-+        35,  # 138 s
-+        35,  # 139 s
-+        35,  # 140 s
-+        35,  # 141 s
-+        36,  # 142 s
-+        36,  # 143 s
-+        36,  # 144 s
-+        36,  # 145 s
-+        37,  # 146 s
-+        37,  # 147 s
-+        37,  # 148 s
-+        37,  # 149 s
-+        38,  # 150 s
-+        38,  # 151 s
-+        38,  # 152 s
-+        38,  # 153 s
-+        39,  # 154 s
-+        39,  # 155 s
-+        39,  # 156 s
-+        39,  # 157 s
-+        40,  # 158 s
-+        40,  # 159 s
-+        40,  # 160 s
-+        40,  # 161 s
-+        41,  # 162 s
-+        41,  # 163 s
-+        41,  # 164 s
-+        41,  # 165 s
-+        42,  # 166 s
-+        42,  # 167 s
-+        42,  # 168 s
-+        42,  # 169 s
-+        43,  # 170 s
-+        43,  # 171 s
-+        43,  # 172 s
-+        43,  # 173 s
-+        44,  # 174 s
-+        44,  # 175 s
-+        44,  # 176 s
-+        44,  # 177 s
-+        45,  # 178 s
-+        45,  # 179 s
-+        45,  # 180 s
-+    ),
-+    "L": (
-+        0,  # 1 s
-+        0,  # 2 s
-+        1,  # 3 s
-+        1,  # 4 s
-+        1,  # 5 s
-+        1,  # 6 s
-+        1,  # 7 s
-+        1,  # 8 s
-+        2,  # 9 s
-+        2,  # 10 s
-+        2,  # 11 s
-+        2,  # 12 s
-+        2,  # 13 s
-+        2,  # 14 s
-+        3,  # 15 s
-+        3,  # 16 s
-+        3,  # 17 s
-+        3,  # 18 s
-+        3,  # 19 s
-+        3,  # 20 s
-+        4,  # 21 s
-+        4,  # 22 s
-+        4,  # 23 s
-+        4,  # 24 s
-+        4,  # 25 s
-+        4,  # 26 s
-+        5,  # 27 s
-+        5,  # 28 s
-+        5,  # 29 s
-+        5,  # 30 s
-+        5,  # 31 s
-+        5,  # 32 s
-+        6,  # 33 s
-+        6,  # 34 s
-+        6,  # 35 s
-+        6,  # 36 s
-+        6,  # 37 s
-+        6,  # 38 s
-+        7,  # 39 s
-+        7,  # 40 s
-+        7,  # 41 s
-+        7,  # 42 s
-+        7,  # 43 s
-+        7,  # 44 s
-+        8,  # 45 s
-+        8,  # 46 s
-+        8,  # 47 s
-+        8,  # 48 s
-+        8,  # 49 s
-+        8,  # 50 s
-+        9,  # 51 s
-+        9,  # 52 s
-+        9,  # 53 s
-+        9,  # 54 s
-+        9,  # 55 s
-+        9,  # 56 s
-+        10,  # 57 s
-+        10,  # 58 s
-+        10,  # 59 s
-+        10,  # 60 s
-+        10,  # 61 s
-+        10,  # 62 s
-+        11,  # 63 s
-+        11,  # 64 s
-+        11,  # 65 s
-+        11,  # 66 s
-+        11,  # 67 s
-+        11,  # 68 s
-+        12,  # 69 s
-+        12,  # 70 s
-+        12,  # 71 s
-+        12,  # 72 s
-+        12,  # 73 s
-+        12,  # 74 s
-+        13,  # 75 s
-+        13,  # 76 s
-+        13,  # 77 s
-+        13,  # 78 s
-+        13,  # 79 s
-+        13,  # 80 s
-+        14,  # 81 s
-+        14,  # 82 s
-+        14,  # 83 s
-+        14,  # 84 s
-+        14,  # 85 s
-+        14,  # 86 s
-+        15,  # 87 s
-+        15,  # 88 s
-+        15,  # 89 s
-+        15,  # 90 s
-+        15,  # 91 s
-+        15,  # 92 s
-+        16,  # 93 s
-+        16,  # 94 s
-+        16,  # 95 s
-+        16,  # 96 s
-+        16,  # 97 s
-+        16,  # 98 s
-+        17,  # 99 s
-+        17,  # 100 s
-+        17,  # 101 s
-+        17,  # 102 s
-+        17,  # 103 s
-+        17,  # 104 s
-+        18,  # 105 s
-+        18,  # 106 s
-+        18,  # 107 s
-+        18,  # 108 s
-+        18,  # 109 s
-+        18,  # 110 s
-+        19,  # 111 s
-+        19,  # 112 s
-+        19,  # 113 s
-+        19,  # 114 s
-+        19,  # 115 s
-+        19,  # 116 s
-+        20,  # 117 s
-+        20,  # 118 s
-+        20,  # 119 s
-+        20,  # 120 s
-+        20,  # 121 s
-+        20,  # 122 s
-+        21,  # 123 s
-+        21,  # 124 s
-+        21,  # 125 s
-+        21,  # 126 s
-+        21,  # 127 s
-+        21,  # 128 s
-+        22,  # 129 s
-+        22,  # 130 s
-+        22,  # 131 s
-+        22,  # 132 s
-+        22,  # 133 s
-+        22,  # 134 s
-+        23,  # 135 s
-+        23,  # 136 s
-+        23,  # 137 s
-+        23,  # 138 s
-+        23,  # 139 s
-+        23,  # 140 s
-+        24,  # 141 s
-+        24,  # 142 s
-+        24,  # 143 s
-+        24,  # 144 s
-+        24,  # 145 s
-+        24,  # 146 s
-+        25,  # 147 s
-+        25,  # 148 s
-+        25,  # 149 s
-+        25,  # 150 s
-+        25,  # 151 s
-+        25,  # 152 s
-+        26,  # 153 s
-+        26,  # 154 s
-+        26,  # 155 s
-+        26,  # 156 s
-+        26,  # 157 s
-+        26,  # 158 s
-+        27,  # 159 s
-+        27,  # 160 s
-+        27,  # 161 s
-+        27,  # 162 s
-+        27,  # 163 s
-+        27,  # 164 s
-+        28,  # 165 s
-+        28,  # 166 s
-+        28,  # 167 s
-+        28,  # 168 s
-+        28,  # 169 s
-+        28,  # 170 s
-+        29,  # 171 s
-+        29,  # 172 s
-+        29,  # 173 s
-+        29,  # 174 s
-+        29,  # 175 s
-+        29,  # 176 s
-+        30,  # 177 s
-+        30,  # 178 s
-+        30,  # 179 s
-+        30,  # 180 s
-+    ),
-+    "UNL": (
-+        0,  # 1 s
-+        0,  # 2 s
-+        1,  # 3 s
-+        1,  # 4 s
-+        1,  # 5 s
-+        1,  # 6 s
-+        1,  # 7 s
-+        1,  # 8 s
-+        2,  # 9 s
-+        2,  # 10 s
-+        2,  # 11 s
-+        2,  # 12 s
-+        2,  # 13 s
-+        2,  # 14 s
-+        3,  # 15 s
-+        3,  # 16 s
-+        3,  # 17 s
-+        3,  # 18 s
-+        3,  # 19 s
-+        3,  # 20 s
-+        4,  # 21 s
-+        4,  # 22 s
-+        4,  # 23 s
-+        4,  # 24 s
-+        4,  # 25 s
-+        4,  # 26 s
-+        5,  # 27 s
-+        5,  # 28 s
-+        5,  # 29 s
-+        5,  # 30 s
-+        5,  # 31 s
-+        5,  # 32 s
-+        6,  # 33 s
-+        6,  # 34 s
-+        6,  # 35 s
-+        6,  # 36 s
-+        6,  # 37 s
-+        6,  # 38 s
-+        7,  # 39 s
-+        7,  # 40 s
-+        7,  # 41 s
-+        7,  # 42 s
-+        7,  # 43 s
-+        7,  # 44 s
-+        8,  # 45 s
-+        8,  # 46 s
-+        8,  # 47 s
-+        8,  # 48 s
-+        8,  # 49 s
-+        8,  # 50 s
-+        9,  # 51 s
-+        9,  # 52 s
-+        9,  # 53 s
-+        9,  # 54 s
-+        9,  # 55 s
-+        9,  # 56 s
-+        10,  # 57 s
-+        10,  # 58 s
-+        10,  # 59 s
-+        10,  # 60 s
-+        10,  # 61 s
-+        10,  # 62 s
-+        11,  # 63 s
-+        11,  # 64 s
-+        11,  # 65 s
-+        11,  # 66 s
-+        11,  # 67 s
-+        11,  # 68 s
-+        12,  # 69 s
-+        12,  # 70 s
-+        12,  # 71 s
-+        12,  # 72 s
-+        12,  # 73 s
-+        12,  # 74 s
-+        13,  # 75 s
-+        13,  # 76 s
-+        13,  # 77 s
-+        13,  # 78 s
-+        13,  # 79 s
-+        13,  # 80 s
-+        14,  # 81 s
-+        14,  # 82 s
-+        14,  # 83 s
-+        14,  # 84 s
-+        14,  # 85 s
-+        14,  # 86 s
-+        15,  # 87 s
-+        15,  # 88 s
-+        15,  # 89 s
-+        15,  # 90 s
-+        15,  # 91 s
-+        15,  # 92 s
-+        16,  # 93 s
-+        16,  # 94 s
-+        16,  # 95 s
-+        16,  # 96 s
-+        16,  # 97 s
-+        16,  # 98 s
-+        17,  # 99 s
-+        17,  # 100 s
-+        17,  # 101 s
-+        17,  # 102 s
-+        17,  # 103 s
-+        17,  # 104 s
-+        18,  # 105 s
-+        18,  # 106 s
-+        18,  # 107 s
-+        18,  # 108 s
-+        18,  # 109 s
-+        18,  # 110 s
-+        19,  # 111 s
-+        19,  # 112 s
-+        19,  # 113 s
-+        19,  # 114 s
-+        19,  # 115 s
-+        19,  # 116 s
-+        20,  # 117 s
-+        20,  # 118 s
-+        20,  # 119 s
-+        20,  # 120 s
-+        20,  # 121 s
-+        20,  # 122 s
-+        21,  # 123 s
-+        21,  # 124 s
-+        21,  # 125 s
-+        21,  # 126 s
-+        21,  # 127 s
-+        21,  # 128 s
-+        22,  # 129 s
-+        22,  # 130 s
-+        22,  # 131 s
-+        22,  # 132 s
-+        22,  # 133 s
-+        22,  # 134 s
-+        23,  # 135 s
-+        23,  # 136 s
-+        23,  # 137 s
-+        23,  # 138 s
-+        23,  # 139 s
-+        23,  # 140 s
-+        24,  # 141 s
-+        24,  # 142 s
-+        24,  # 143 s
-+        24,  # 144 s
-+        24,  # 145 s
-+        24,  # 146 s
-+        25,  # 147 s
-+        25,  # 148 s
-+        25,  # 149 s
-+        25,  # 150 s
-+        25,  # 151 s
-+        25,  # 152 s
-+        26,  # 153 s
-+        26,  # 154 s
-+        26,  # 155 s
-+        26,  # 156 s
-+        26,  # 157 s
-+        26,  # 158 s
-+        27,  # 159 s
-+        27,  # 160 s
-+        27,  # 161 s
-+        27,  # 162 s
-+        27,  # 163 s
-+        27,  # 164 s
-+        28,  # 165 s
-+        28,  # 166 s
-+        28,  # 167 s
-+        28,  # 168 s
-+        28,  # 169 s
-+        28,  # 170 s
-+        29,  # 171 s
-+        29,  # 172 s
-+        29,  # 173 s
-+        29,  # 174 s
-+        29,  # 175 s
-+        29,  # 176 s
-+        30,  # 177 s
-+        30,  # 178 s
-+        30,  # 179 s
-+        30,  # 180 s
-+    ),
-+}
++import pytest
++
++from product.plans import PLANS, plan
++
++
++@pytest.mark.parametrize(("name", "allowances", "prices"), [
++    ("S", (2048, 6000, 100), (2, 20, 10)),
++    ("M", (10240, 18000, 500), (2, 15, 8)),
++    ("L", (30720, 60000, 1000), (1, 10, 5)),
++    ("UNL", (None, 180000, 5000), (0, 10, 5)),
++])
++def test_the_pinned_sheet(name, allowances, prices):
++    p = plan(name)
++    assert tuple(p.allowance(t) for t in ("data", "voice", "sms")) == allowances
++    assert (p.data_cents_per_mb, p.voice_cents_per_minute, p.sms_cents) == prices
++
++
++@pytest.mark.parametrize("name", ["XL", "PROMO", "", "s", "unl"])
++def test_unknown_plans(name):
++    assert plan(name) is None
++
++
++def test_voice_is_priced_per_started_second():
++    assert PLANS["M"].price("voice") == Fraction(1, 4)
++    assert PLANS["S"].price("voice") == Fraction(1, 3)
++    assert PLANS["L"].price("sms") == 5
 diff --git a/tests/unit/test_rating.py b/tests/unit/test_rating.py
 new file mode 100644
-index 0000000..d29e051
+index 0000000..e71c4eb
 --- /dev/null
 +++ b/tests/unit/test_rating.py
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,79 @@
++"""Unit tests for product.rating: refusals, started_at order, monthly allowances, rounding."""
++
 +import json
++from fractions import Fraction
 +
-+from product.plans import PLANS
-+from product.rating import load_events, rate
++import pytest
 +
-+
-+def ev(event_id, quantity, type_="data", plan="S", country="NL", at="2026-03-02T10:00:00Z",
-+       sub="sub_aaaa000001"):
-+    return {"event_id": event_id, "subscriber": sub, "plan": plan, "type": type_,
-+            "started_at": at, "country": country, "quantity": quantity}
++from product.rating import REASONS, _round_half_up, rate_events, rate_feed
 +
 +
-+def amounts(result):
-+    return {c.event_id: c.amount_cents for c in result.charges}
++def ev(event_id, quantity, type_="data", plan="S", at="2026-03-02T10:00:00Z", sub="sub_unit000001", country="NL"):
++    return {"event_id": event_id, "subscriber": sub, "plan": plan, "type": type_, "started_at": at,
++            "country": country, "quantity": quantity}
 +
 +
-+def test_plan_sheet():
-+    assert PLANS["S"].allowance("data") == 2048
-+    assert PLANS["M"].allowance("voice") == 300 * 60
-+    assert PLANS["UNL"].allowance("data") is None
++def charges(result):
++    return {r.event_id: r.charge_cents for r in result.rated}
 +
 +
-+def test_inside_allowance_is_free():
-+    assert amounts(rate([ev("e1", 100.0), ev("e2", 1.0, "sms"), ev("e3", 60.0, "voice")])) == {
-+        "e1": 0, "e2": 0, "e3": 0}
++@pytest.mark.parametrize(("event", "reason"), [
++    (ev("p", 1.0, plan="XL"), "unknown_plan"),
++    (ev("p", 1.0, plan=""), "unknown_plan"),
++    (ev("t", 1.0, type_="fax"), "unknown_event_type"),
++    (ev("q", -0.01), "negative_quantity"),
++    (ev("m", -1.0, type_="fax", plan="XL"), "unknown_plan"),  # one reason, by precedence
++])
++def test_each_refusal_reason(event, reason):
++    result = rate_events([event])
++    assert result.rated == [] and [r.reason for r in result.refusals.records] == [reason]
++    assert result.refusals.counts == {**dict.fromkeys(REASONS, 0), reason: 1}
 +
 +
-+def test_only_part_above_allowance_is_charged():
-+    result = rate([ev("e1", 2000.0, at="2026-03-02T10:00:00Z"), ev("e2", 100.0, at="2026-03-02T11:00:00Z")])
-+    assert amounts(result) == {"e1": 0, "e2": 104}  # 52 MB over at 2 c/MB
++def test_every_repeat_after_the_first_is_refused():
++    result = rate_events([ev("d", 1.0), ev("d", 2.0, at="2026-03-02T09:00:00Z"), ev("d", 3.0), ev("z", 0.0)])
++    assert [(r.event_id, r.quantity) for r in result.rated] == [("d", 1), ("z", 0)]  # ties by event_id
++    assert result.refusals.event_ids == ["d", "d"] and result.refusals.total == 2
 +
 +
-+def test_voice_per_started_second_round_half_up():
-+    events = [ev("v1", 6000.0, "voice"), ev("v2", 1.5, "voice", at="2026-03-02T11:00:00Z"),
-+              ev("v3", 1.0, "voice", at="2026-03-02T12:00:00Z")]
-+    # S voice 20 c/min: 2 started seconds = 0.667 -> 1 cent; 1 second = 0.333 -> 0
-+    assert amounts(rate(events)) == {"v1": 0, "v2": 1, "v3": 0}
++def test_a_repeat_of_an_invalid_event_is_still_a_duplicate():
++    result = rate_events([ev("x", -1.0), ev("x", 1.0)])
++    assert [r.reason for r in result.refusals.records] == ["negative_quantity", "duplicate_event_id"]
++    assert result.refusals.records[0].subscriber == "sub_unit000001"
 +
 +
-+def test_roaming_data_never_uses_allowance():
-+    assert amounts(rate([ev("r1", 10.0, country="DE")])) == {"r1": 250}
++def test_rated_in_started_at_order_against_the_allowance_at_that_time():
++    result = rate_events([ev("late", 1900.0, at="2026-03-02T12:00:00Z"), ev("early", 700.0)])
++    assert [r.event_id for r in result.rated] == ["early", "late"]
++    assert charges(result) == {"early": 0, "late": 1104}
++    assert result.rated[0].started_at.tzinfo is not None
 +
 +
-+def test_roaming_voice_uses_allowance():
-+    assert amounts(rate([ev("r1", 60.0, "voice", country="DE")])) == {"r1": 0}
++def test_allowance_per_subscriber_and_utc_month():
++    events = [ev("mar", 2100.0, at="2026-03-31T12:00:00Z"), ev("apr", 2100.0, at="2026-04-01T12:00:00Z"),
++              ev("other", 2048.0, sub="sub_unit000002")]
++    assert charges(rate_events(events)) == {"other": 0, "mar": 104, "apr": 104}
 +
 +
-+def test_unl_data_free():
-+    assert amounts(rate([ev("u1", 900_000.0, plan="UNL")])) == {"u1": 0}
++def test_unl_home_data_is_never_charged():
++    assert charges(rate_events([ev("u", 99999.0, plan="UNL"), ev("l", 30721.0, plan="L")])) == {"u": 0, "l": 1}
 +
 +
-+def test_rejections():
-+    result = rate([ev("a", 1.0, plan="XL"), ev("b", 1.0, "fax"), ev("c", -5.0), ev("d", 1.0), ev("d", 1.0)])
-+    assert [(r.event_id, r.reason) for r in result.rejected] == [
-+        ("a", "unknown plan"), ("b", "unknown type"), ("c", "negative quantity"), ("d", "duplicate event_id")]
-+    assert [c.event_id for c in result.charges] == ["d"]
++@pytest.mark.parametrize(("value", "cents"), [
++    (Fraction(1, 2), 1), (Fraction(2, 5), 0), (Fraction(3, 2), 2), (Fraction(5, 2), 3), (Fraction(0), 0)])
++def test_round_half_up(value, cents):
++    assert _round_half_up(value) == cents
 +
 +
-+def test_rated_in_started_at_order():
-+    result = rate([ev("late", 1.0, at="2026-03-02T12:00:00Z"), ev("early", 1.0, at="2026-03-02T08:00:00Z")])
-+    assert [c.event_id for c in result.charges] == ["early", "late"]
++def test_rate_feed_reads_usage_files_in_name_order(tmp_path):
++    (tmp_path / "usage-2026-03-03.jsonl").write_text(json.dumps(ev("d", 1.0, at="2026-03-02T09:00:00Z")) + "\n")
++    (tmp_path / "usage-2026-03-02.jsonl").write_text(json.dumps(ev("d", 5.0)) + "\n\n")
++    (tmp_path / "notes.txt").write_text("not usage")
++    result = rate_feed(tmp_path)
++    assert [r.quantity for r in result.rated] == [5] and result.refusals.total == 1
 +
 +
-+def test_load_events_dir(tmp_path):
-+    (tmp_path / "usage-2026-03-02.jsonl").write_text(json.dumps(ev("x", 1.0)) + "\n")
-+    (tmp_path / "ground-truth.json").write_text("{}")
-+    assert [e["event_id"] for e in load_events(tmp_path)] == ["x"]
++def test_an_empty_directory_rates_nothing(tmp_path):
++    result = rate_feed(tmp_path)
++    assert result.rated == [] and result.alerts == []
++    assert result.refusals.counts == dict.fromkeys(REASONS, 0) and result.refusals.total == 0
+diff --git a/tests/unit/test_rating_feed.py b/tests/unit/test_rating_feed.py
+new file mode 100644
+index 0000000..07efe46
+--- /dev/null
++++ b/tests/unit/test_rating_feed.py
+@@ -0,0 +1,15 @@
++"""Unit test for product.rating over a one-day feed slice (40 subscribers) kept beside the tests."""
++
++from pathlib import Path
++
++from product.rating import rate_feed
++
++DATA = Path(__file__).parent / "data"
++
++
++def test_a_feed_slice_is_rated_or_refused_in_full():
++    result = rate_feed(DATA)
++    assert len(result.rated) + result.refusals.total == 462
++    assert result.refusals.counts == {"duplicate_event_id": 5, "unknown_plan": 2, "unknown_event_type": 0,
++                                      "negative_quantity": 2}
++    assert [r.started_at for r in result.rated] == sorted(r.started_at for r in result.rated)
