@@ -44,6 +44,7 @@ class Job:
     models: list[str] = field(default_factory=list)
     turns: int = 0
     stage: str = ""
+    warnings: list[str] = field(default_factory=list)  # added to every ledger record of this job
 
     @property
     def root(self) -> Path:
@@ -89,6 +90,8 @@ def record(job: Job, stage: str, verdict: str, started: float, **extra: Any) -> 
            "pipeline": job.cfg.env.get("CI_PIPELINE_ID"), "job": job.cfg.env.get("CI_JOB_ID"),
            "cost_usd": round(sum(job.costs), 6) if job.costs else (0.0 if job.replay else None),
            "models": sorted(set(job.models)), "turns": job.turns or None, **extra}
+    if job.warnings:
+        rec["warnings"] = list(job.warnings)
     if job.replay:
         rec["recording"] = job.cfg.scenario
     return ledger.append(job.root, job.iid, rec)
@@ -227,7 +230,7 @@ def pickup(cfg: Config, gl: GitLab, remote: str | None, start_pipeline: bool = T
     for issue in ready:
         problems = lint.intent(issue.get("description") or "")
         if problems:
-            gl.update_issue(issue["iid"], add=[label("blocked")], remove=[label("ready")])
+            gl.update_issue(issue["iid"], add=[label("blocked")], remove=[label("ready"), label("draft")])
             gl.comment_issue(issue["iid"], f"{MARK}\n**❌ ADLC · pickup** — intent.md does not lint; fix "
                              "the issue description and label it adlc::ready again:\n\n"
                              + "\n".join(f"- {p}" for p in problems))
@@ -260,7 +263,7 @@ def _start_issue(cfg: Config, gl: GitLab, issue: dict, remote: str | None, start
                                                  ("iid", "title", "web_url", "created_at")}, indent=2) + "\n")
     record(job, "pickup", "pass", started, branch=branch, issue_created_at=issue.get("created_at"))
     save(job, f"adlc(pickup): #{iid} intent from the issue")
-    gl.update_issue(iid, add=[label("in-progress")], remove=[label("ready"), label("blocked")])
+    gl.update_issue(iid, add=[label("in-progress")], remove=[label("ready"), label("blocked"), label("draft")])
     pipeline, where = None, "no pipeline started (local run)"
     if start_pipeline and remote:
         try:
@@ -279,21 +282,71 @@ def _start_issue(cfg: Config, gl: GitLab, issue: dict, remote: str | None, start
 # --- stage jobs ---------------------------------------------------------------------------------
 
 
+def sample_data(root: Path) -> Path:
+    """The sample feed every stage looks at: seed 42, 3 days, in data/usage/ (not committed)."""
+    from generator.__main__ import main as generate
+
+    data = root / "data" / "usage"
+    generate(["--seed", "42", "--days", "3", "--out", str(data)])
+    return data
+
+
+def sample_subscribers(data: Path) -> set[str]:
+    subs: set[str] = set()
+    for f in data.glob("usage-*.jsonl"):
+        for line in f.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                subs.add(json.loads(line)["subscriber"])
+    return subs
+
+
+def _specs_fix(job: Job, subscribers: set[str]) -> list[str]:
+    """Lint the specs agent's specs.md before acceptance tests exist. On problems, keep the draft as
+    adlc/<iid>/specs-draft-<n>.md and give the agent the lint report, up to [specs] lint_fix_rounds
+    times. A question that blocks a story is the requester's to answer: no fix round for it.
+    Returns the problems of the first draft (empty when it linted clean)."""
+    first: list[str] = []
+    for n in range(1, job.cfg.specs_fix_rounds + 1):
+        problems = lint.specs(job.art("specs.md").read_text(encoding="utf-8"), None, subscribers)
+        if not problems or any(p.startswith("open question blocks") for p in problems):
+            break
+        first = first or problems
+        shutil.copyfile(job.art("specs.md"), job.art(f"specs-draft-{n}.md"))
+        listing = "\n".join(f"- {p}" for p in problems)
+        comment(job, "specs", "🔁", f"specs lint found {len(problems)} problem(s) in the draft "
+                f"({job.link(f'specs-draft-{n}.md')}); the specs agent fixes them (round {n}):\n\n{listing}")
+        if job.replay:
+            write_prompt_preview(job, "specs-fix", f"specs-fix-{n}", problems=listing)
+            break
+        call_agent(job, "specs", "specs-fix", f"specs-fix-{n}", problems=listing)
+    return first
+
+
 def specs(job: Job) -> None:
     started = time.monotonic()
+    subscribers = sample_subscribers(sample_data(job.root))
+    fixed: list[str] = []
     if job.replay:
         write_prompt_preview(job, "specs")
+        if (job.cfg.recordings / "specs/specs-draft.md").exists():
+            replay.copy(job.cfg, "specs/specs-draft.md", job.art("specs.md"))
+            fixed = _specs_fix(job, subscribers)
         write_prompt_preview(job, "acceptance")
         replay.copy(job.cfg, "specs/specs.md", job.art("specs.md"))
         replay.copy_tree(job.cfg, "specs/files", job.root)
     else:
-        call_agent(job, "specs", "specs")
-        share_active_initiative(job.root)
-        call_agent(job, "specs", "acceptance")
+        try:
+            call_agent(job, "specs", "specs")
+            share_active_initiative(job.root)
+            if job.art("specs.md").exists():
+                fixed = _specs_fix(job, subscribers)
+            call_agent(job, "specs", "acceptance")
+        except StageFailed as exc:
+            fail(job, "specs", str(exc), started)
     if not job.art("specs.md").exists():
         fail(job, "specs", f"{job.rel('specs.md')} was not written", started)
     text = job.art("specs.md").read_text(encoding="utf-8")
-    problems = lint.specs(text, job.root)
+    problems = lint.specs(text, job.root, subscribers)
     items_open = lint.open_items(text)
     if problems:
         if items_open.blocking or items_open.questions:
@@ -307,7 +360,7 @@ def specs(job: Job) -> None:
     items = specs_stories(job)
     record(job, "specs", "pass", started, stories=[s.id for s in items],
            requirements=len(lint.requirement_ids(text)), open_questions=items_open.questions,
-           assumptions=items_open.assumptions)
+           assumptions=items_open.assumptions, lint_fixed=fixed)
     save(job, f"adlc(specs): #{job.iid} specs.md, {len(items)} stories, acceptance tests")
     table = "\n".join(f"| {s.id} | {s.title} | {', '.join(s.covers)} | `{s.test}` |" for s in items)
     notes = ""
@@ -391,6 +444,11 @@ def review(job: Job) -> None:
     started = time.monotonic()
     items = specs_stories(job)
     rids = lint.requirement_ids(job.art("specs.md").read_text(encoding="utf-8"))
+    if job.cfg.model("review") == job.cfg.model("plan"):
+        warning = (f"the reviewer runs on the plan's model ({job.cfg.model('plan')}): the review is not "
+                   "independent; set ADLC_MODEL_REVIEW (or [models] review) to a different model")
+        job.warnings.append(warning)
+        comment(job, "review", "⚠️", warning)
     loop = 0
     while True:
         loop += 1
@@ -432,6 +490,7 @@ def review(job: Job) -> None:
             fail(job, "review", f"re-plan failed: {exc}", started, loops=loop)
     record(job, "review", "pass", started, loops=loop - 1, findings=len(found),
            model=job.cfg.model("review") if not job.replay else None)
+    job.warnings.clear()
     save(job, f"adlc(review): #{job.iid} plan approved after {loop - 1} revise loop(s)")
     comment(job, "review", "✅", f"{job.link('review.md')}: verdict **approve** after {loop - 1} revise "
             f"loop(s), {len(found)} finding(s).\n\n" + "\n".join(f"- {f}" for f in found))
@@ -515,6 +574,7 @@ def build(job: Job) -> None:
 
 def test(job: Job) -> None:
     started = time.monotonic()
+    sample_data(job.root)  # acceptance tests may read the seed-42 feed in data/usage/
     records = ledger.read(job.root, job.iid)
     stories = [(r["story"], r["base"], r["head"]) for r in records if r["stage"] == "build"
                and r["verdict"] == "built"]
@@ -557,10 +617,7 @@ def evidence_scenarios(job: Job, base: str) -> list[lint.Scenario]:
 
 def evidence_stage(job: Job) -> None:
     started = time.monotonic()
-    from generator.__main__ import main as generate
-
-    data = job.root / "data" / "usage"
-    generate(["--seed", "42", "--days", "3", "--out", str(data)])
+    data = sample_data(job.root)
     port = job.cfg.evidence_port
     base = f"http://127.0.0.1:{port}"
     log = job.root / "reports" / "app.log"

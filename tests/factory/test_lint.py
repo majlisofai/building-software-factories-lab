@@ -81,3 +81,15 @@ def test_evidence_scenarios():
     problems = lint.specs(text)
     assert any("evidence scenario 2" in p for p in problems)
     assert any("E3 names unknown requirement R99" in p for p in problems)
+
+
+def test_evidence_scenario_must_name_a_subscriber_in_the_sample_data():
+    text = SPECS + ("\n## Evidence scenarios\n"
+                    "- **E1** Roaming day at the cap (R1) — path: `/subscribers/sub_bf40ef395` — look for: 500 cents\n"
+                    "- **E2** Index (R1) — path: `/` — look for: masked tokens\n")
+    problems = lint.specs(text, subscribers={"sub_bf40ef3935"})
+    assert [p for p in problems if "sample data" in p] == [
+        "evidence scenario E1 names subscriber sub_bf40ef395, which is not in the sample data (seed 42)"]
+    assert not any("sample data" in p for p in lint.specs(text.replace("sub_bf40ef395", "sub_bf40ef3935"),
+                                                          subscribers={"sub_bf40ef3935"}))
+    assert not any("sample data" in p for p in lint.specs(text))  # no data given: not checked

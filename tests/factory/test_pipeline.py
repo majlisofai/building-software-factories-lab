@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from factory import config, evidence, ledger, metrics, stages
+from factory import config, evidence, ledger, lint, metrics, stages
 
 LABEL = config.label
 
@@ -126,3 +126,101 @@ def test_specs_lint_failure_stops_the_line(factory):
         stages.specs(job)
     assert json.loads((factory.root / f"adlc/{issue['iid']}/ledger.jsonl").read_text().splitlines()[-1])[
         "verdict"] == "fail"
+
+
+def test_ticket_is_a_draft_until_the_requester_signs(factory, tmp_path):
+    import argparse
+
+    from factory.__main__ import cmd_ready, cmd_ticket
+
+    intent = tmp_path / "intent.md"
+    intent.write_text((factory.root / "recordings/NIM-1/intake/intent.md").read_text())
+    assert cmd_ticket(factory.cfg, argparse.Namespace(path=str(intent))) == 0
+    iid = factory.store.data["issues"][-1]["iid"]
+    assert factory.store.issue(iid)["labels"] == [LABEL("draft")]
+    assert stages.pickup(factory.cfg, factory.gl, None, start_pipeline=False) is None  # drafts are ignored
+    assert cmd_ready(factory.cfg, argparse.Namespace(issue=iid)) == 0
+    assert factory.store.issue(iid)["labels"] == [LABEL("ready")]
+    # signed in the GitLab UI instead: adlc::ready added, adlc::draft left on; pickup clears both
+    factory.gl.update_issue(iid, add=[LABEL("draft")])
+    started = stages.pickup(factory.cfg, factory.gl, None, start_pipeline=False)
+    assert started["iid"] == iid and factory.store.issue(iid)["labels"] == [LABEL("in-progress")]
+
+
+def test_specs_lint_fix_round_replays_the_recorded_draft(factory):
+    rec = factory.root / "recordings/NIM-1/specs"
+    draft = (rec / "specs.md").read_text()
+    m = __import__("re").search(r"/subscribers/(sub_[0-9a-f]+)", draft)
+    if not m:
+        pytest.skip("recording has no subscriber scenario")
+    (rec / "specs-draft.md").write_text(draft.replace(m.group(1), m.group(1)[:-1]))
+    issue = factory.ticket()
+    started = stages.pickup(factory.cfg, factory.gl, None, start_pipeline=False)
+    job = factory.job(issue["iid"], started["branch"])
+    stages.specs(job)
+    rec_ = ledger.read(factory.root, issue["iid"])[-1]
+    assert rec_["verdict"] == "pass" and any("not in the sample data" in p for p in rec_["lint_fixed"])
+    assert (factory.root / f"adlc/{issue['iid']}/specs-draft-1.md").exists()
+    assert (factory.root / f"adlc/{issue['iid']}/prompts/specs-fix-1.md").exists()
+    assert any("specs lint found" in n["body"] for n in factory.store.notes("Issue", issue["iid"]))
+
+
+def test_metrics_collect_every_run_of_an_issue(factory, monkeypatch):
+    from factory.__main__ import _collect
+
+    iid, _ = run_to_mr(factory, monkeypatch)
+    mr = factory.store.data["mrs"][0]
+    factory.store.set_mr_state(mr["iid"], "closed", note="Bill shows a raw token.")
+    stages.reconcile(factory.cfg, factory.gl)
+    # the requester fixes the description and signs again: a second run on adlc/<iid>-...-r2 fails at specs
+    factory.gl.update_issue(iid, add=[LABEL("ready")], remove=[LABEL("rejected")])
+    subprocess.run(["git", "checkout", "-q", "-f", "main"], cwd=factory.root, check=True)
+    started = stages.pickup(factory.cfg, factory.gl, None, start_pipeline=False)
+    assert started["branch"].endswith("-r2")
+    rec = factory.root / "recordings/NIM-1/specs/specs.md"
+    rec.write_text(rec.read_text().replace("- covers: R5", "- covers: R99"))
+    with pytest.raises(stages.StageFailed):
+        stages.specs(factory.job(iid, started["branch"]))
+    subprocess.run(["git", "checkout", "-q", "-f", "main"], cwd=factory.root, check=True)
+    _, _, ledgers, rejections = _collect(factory.cfg, factory.gl)
+    runs = ledgers[iid]
+    assert [r["stage"] for r in runs].count("pickup") == 2
+    assert any(r["stage"] == "specs" and r["verdict"] == "fail" for r in runs)
+    assert any(r["stage"] == "mr" for r in runs)
+    assert len(runs) == len({json.dumps(r, sort_keys=True) for r in runs})
+    assert rejections == [{"issue": iid, "mr": mr["iid"], "reason": "Bill shows a raw token."}]
+
+
+def test_review_warns_when_the_reviewer_shares_the_plan_model(factory):
+    issue = factory.ticket()
+    started = stages.pickup(factory.cfg, factory.gl, None, start_pipeline=False)
+    same = factory.with_env(ADLC_MODEL_REVIEW="z-ai/glm-5.3")
+    job = factory.job(issue["iid"], started["branch"], same)
+    for name in ("specs", "plan", "review"):
+        stages.RUNNERS[name](job)
+    recs = ledger.read(factory.root, issue["iid"])
+    review = [r for r in recs if r["stage"] == "review"][-1]
+    assert review["verdict"] == "pass" and "not independent" in review["warnings"][0]
+    assert not any("warnings" in r for r in recs if r["stage"] != "review")
+    assert any("⚠️ ADLC · review" in n["body"] for n in factory.store.notes("Issue", issue["iid"]))
+    stages.build(job)
+    assert "warnings" not in ledger.read(factory.root, issue["iid"])[-1]
+
+
+def test_specs_lint_command(factory, capsys):
+    import argparse
+
+    from factory.__main__ import cmd_specs_lint
+
+    issue = factory.ticket()
+    started = stages.pickup(factory.cfg, factory.gl, None, start_pipeline=False)
+    job = factory.job(issue["iid"], started["branch"])
+    stages.specs(job)
+    assert cmd_specs_lint(factory.cfg, argparse.Namespace(issue=issue["iid"])) == 0
+    assert capsys.readouterr().out.strip().endswith("specs.md: OK")
+    spec = factory.root / f"adlc/{issue['iid']}/specs.md"
+    first_test = lint.stories(spec.read_text())[0].test
+    (factory.root / first_test).unlink()
+    assert cmd_specs_lint(factory.cfg, argparse.Namespace(issue=issue["iid"])) == 1
+    out = capsys.readouterr().out
+    assert f"  - story 1.1: acceptance test {first_test} not found" in out and "specs.md: 1 problem(s)" in out

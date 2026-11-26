@@ -26,6 +26,7 @@ OPEN_Q_RE = re.compile(r"Open question:\s*(.+)$", re.M)
 ASSUMPTION_RE = re.compile(r"Assumption:\s*(.+)$", re.M)
 BLOCKS_RE = re.compile(r"\(blocks? ([\d.,\s]+)\)")
 SCENARIO_RE = re.compile(r"^\*\*(E\d+)\*\*\s+(.+?)\s+\(([^)]*)\)\s+—\s+path:\s+`([^`]+)`\s+—\s+look for:\s+(.+)$")
+SUBSCRIBER_RE = re.compile(r"\bsub_[0-9A-Za-z]+")
 
 
 def sections(text: str, level: int = 2) -> dict[str, str]:
@@ -172,7 +173,9 @@ def build_order(items: list[Story]) -> list[Story]:
     return [by_id[i] for i in done]
 
 
-def specs(text: str, root: Path | None = None) -> list[str]:
+def specs(text: str, root: Path | None = None, subscribers: set[str] | None = None) -> list[str]:
+    """Problems in specs.md. `root`: also check that each story's acceptance test exists.
+    `subscribers`: the sample data's subscriber tokens; each evidence scenario path must name one."""
     errors = []
     secs = sections(text)
     errors += _missing(secs, SPECS_SECTIONS)
@@ -222,6 +225,9 @@ def specs(text: str, root: Path | None = None) -> list[str]:
     errors += scenario_errors
     errors += [f"evidence scenario {s.id} names unknown requirement {r}"
                for s in found for r in s.requirements if r not in rids]
+    if subscribers is not None:
+        errors += [f"evidence scenario {s.id} names subscriber {t}, which is not in the sample data (seed 42)"
+                   for s in found for t in SUBSCRIBER_RE.findall(s.path) if t not in subscribers]
     try:
         build_order(items)
     except ValueError as exc:

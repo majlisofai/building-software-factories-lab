@@ -17,7 +17,7 @@ issue_arg = $(if $(ISSUE),--issue $(ISSUE))
 
 .PHONY: help setup setup-evidence test smoke clean status bmad-install generate serve venv \
 	gitlab-up gitlab-down gitlab-token runner-register gitlab-project ci-image project-setup \
-	intake intent-lint ticket tickets ci-lint trigger pipeline schedule stage metrics failures
+	intake intent-lint ticket ready tickets ci-lint trigger pipeline schedule stage specs-lint metrics failures
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} \
@@ -79,9 +79,9 @@ runner-register: ## Register the docker-executor runner (image adlc-ci:local)
 ci-image: ## Build the CI image adlc-ci:local from ci/Dockerfile
 	ci/build-image.sh
 
-gitlab-project: venv ## Create root/nimbus-factory, push this checkout (REF=HEAD), then project-setup
-	local-gitlab/project.sh . $(or $(REF),HEAD)
-	@$(FACTORY) project-setup --ci-gitlab-url http://gitlab:8929
+gitlab-project: venv ## Create root/nimbus-factory (ADLC_PROJECT_NAME=...), push this checkout (REF=HEAD), then project-setup
+	FORCE=$(FORCE) local-gitlab/project.sh . $(or $(REF),HEAD)
+	@$(FACTORY) project-setup --ci-gitlab-url http://gitlab:8929 $(if $(FORCE),--force)
 
 ##@ Lab 01: Intake
 
@@ -91,8 +91,11 @@ intake: venv ## Interview with Mary (bmad-agent-analyst): intake/intent.md + int
 intent-lint: venv ## Check intake/intent.md: sections, concrete values, no TODO
 	@$(FACTORY) intent-lint
 
-ticket: venv ## Create the GitLab issue from intake/intent.md with label adlc::ready
+ticket: venv ## Create the GitLab issue from intake/intent.md with label adlc::draft
 	@$(FACTORY) ticket
+
+ready: venv ## The requester signs the issue (ISSUE=<iid>): adlc::draft -> adlc::ready
+	@$(FACTORY) ready --issue $(ISSUE)
 
 tickets: venv ## List issues by adlc:: label
 	@$(FACTORY) tickets
@@ -111,13 +114,16 @@ pipeline: venv ## Status of the latest pipeline ([ISSUE=<iid>])
 schedule: venv ## Create the pickup pipeline schedule (every 10 minutes)
 	@$(FACTORY) schedule
 
-project-setup: venv ## Labels, protected branches (main, adlc/*), Developer factory token, variables, schedule
-	@$(FACTORY) project-setup $(if $(CI_GITLAB_URL),--ci-gitlab-url $(CI_GITLAB_URL))
+project-setup: venv ## Labels, protected branches (main, adlc/*), Developer factory token, variables (FORCE=1 overwrites), schedule
+	@$(FACTORY) project-setup $(if $(CI_GITLAB_URL),--ci-gitlab-url $(CI_GITLAB_URL)) $(if $(FORCE),--force)
 
 ##@ Labs 03-06: one stage locally (the code CI runs; for debugging)
 
 stage: venv ## Run one stage (STAGE=pickup|specs|plan|review|build|test|evidence|mr ISSUE=<iid>)
 	@$(FACTORY) stage $(STAGE) $(issue_arg)
+
+specs-lint: venv ## Lab 03: check adlc/<iid>/specs.md in this checkout (ISSUE=<iid>), as the specs job does
+	@$(FACTORY) specs-lint $(issue_arg)
 
 ##@ Lab 06: Measure
 

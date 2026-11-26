@@ -78,8 +78,14 @@ def test_project_setup_protects_branches_and_sets_protected_variables(gl):
     root = Path(__file__).resolve().parents[2]
     cfg = config.load(root, env={"ADLC_GITLAB_URL": client.api.removesuffix("/api/v4"), "ADLC_PROJECT": "1",
                                  "ADLC_GITLAB_TOKEN": fakegitlab.TOKEN, "OPENROUTER_API_KEY": "sk-or-test-key"})
-    cmd_project_setup(cfg, argparse.Namespace(ci_gitlab_url="http://gitlab:8929", reuse_token=False,
-                                              no_schedule=False, cron="*/10 * * * *"))
+    def setup(c, force=False):
+        cmd_project_setup(c, argparse.Namespace(ci_gitlab_url="http://gitlab:8929", reuse_token=False,
+                                                no_schedule=True, cron="*/10 * * * *", force=force))
+
+    setup(cfg)
+    from factory.__main__ import cmd_schedule
+
+    cmd_schedule(cfg, argparse.Namespace(cron="*/10 * * * *"))
     prot = store.data["protected"]
     assert prot["main"]["merge_access_level"] == 40 and prot["main"]["allow_force_push"] is False
     assert prot["adlc/*"]["push_access_level"] == 30 and prot["adlc/*"]["allow_force_push"] is False
@@ -88,4 +94,13 @@ def test_project_setup_protects_branches_and_sets_protected_variables(gl):
     assert v["OPENROUTER_API_KEY"]["masked"] and v["OPENROUTER_API_KEY"]["protected"]
     assert v["ADLC_GITLAB_URL"]["value"] == "http://gitlab:8929"
     assert store.data["tokens"][0]["access_level"] == 30
-    assert len(store.data["schedules"]) == 1 and len(store.data["labels"]) == 6
+    assert len(store.data["schedules"]) == 1 and len(store.data["labels"]) == 7
+    assert v["ADLC_IMAGE"]["value"] == "adlc-ci:local"  # adlc.toml [ci] image
+    # a second run keeps what the class set (image, agent, token); FORCE=1 overwrites
+    client.set_variable("ADLC_IMAGE", "registry.class/adlc-ci:1")
+    other = config.load(root, env={**cfg.env, "ADLC_IMAGE": "elsewhere:2", "ADLC_AGENT": "claude"})
+    setup(other)
+    assert v["ADLC_IMAGE"]["value"] == "registry.class/adlc-ci:1" and v["ADLC_AGENT"]["value"] == "replay"
+    assert len(store.data["tokens"]) == 1
+    setup(other, force=True)
+    assert v["ADLC_IMAGE"]["value"] == "elsewhere:2" and v["ADLC_AGENT"]["value"] == "claude"

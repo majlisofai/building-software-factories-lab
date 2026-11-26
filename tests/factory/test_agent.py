@@ -58,7 +58,8 @@ def test_run_passes_prompt_last_with_model_and_tools(tmp_path, monkeypatch):
     script = tmp_path / "fake-claude"
     script.write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
                       "open('ARGS.json', 'w').write(json.dumps({'argv': sys.argv[1:], "
-                      "'model': os.environ['ANTHROPIC_MODEL'], 'base': os.environ['ANTHROPIC_BASE_URL']}))\n"
+                      "'model': os.environ['ANTHROPIC_MODEL'], 'base': os.environ['ANTHROPIC_BASE_URL'], "
+                      "'git': os.environ.get('GIT_COMMITTER_EMAIL')}))\n"
                       "print(json.dumps({'type': 'result', 'result': 'ok', 'num_turns': 3}))\n")
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setattr(agent, "openrouter_usage", lambda key: None)
@@ -73,3 +74,4 @@ def test_run_passes_prompt_last_with_model_and_tools(tmp_path, monkeypatch):
     assert args["argv"][args["argv"].index("--model") + 1] == "z-ai/glm-5.3" == args["model"]
     assert any(a.startswith("--allowedTools=") and "Bash(uv run:*)" in a for a in args["argv"])
     assert args["base"] == "https://openrouter.ai/api"
+    assert args["git"] == "agent@adlc.local"  # BMad commits; CI containers have no git identity

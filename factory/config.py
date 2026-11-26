@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 LABELS = {
+    "draft": ("adlc::draft", "#868686"),
     "ready": ("adlc::ready", "#1f75cb"),
     "in-progress": ("adlc::in-progress", "#e9be74"),
     "in-review": ("adlc::in-review", "#6699cc"),
@@ -34,6 +35,7 @@ class Config:
     timeout_s: int
     models: dict[str, str]
     max_revise_loops: int
+    specs_fix_rounds: int
     gate_order: tuple[str, ...]
     max_diff_lines: int
     diff_exclude: tuple[str, ...]
@@ -41,6 +43,7 @@ class Config:
     protected_after_specs: tuple[str, ...]
     evidence_port: int
     evidence_pages: tuple[str, ...]
+    image: str
     scenario: str
     candidate: str
     candidate_story: str
@@ -113,6 +116,7 @@ def load(root: Path | None = None, env: dict[str, str] | None = None) -> Config:
         timeout_s=int(env.get("ADLC_TIMEOUT_S") or agent.get("timeout_s", 3600)),
         models=model_map,
         max_revise_loops=int(raw.get("review", {}).get("max_revise_loops", 2)),
+        specs_fix_rounds=int(raw.get("specs", {}).get("lint_fix_rounds", 1)),
         gate_order=tuple(gates.get("order", ())),
         max_diff_lines=int(gates.get("max_diff_lines", 400)),
         diff_exclude=tuple(gates.get("diff_exclude", ())),
@@ -120,6 +124,7 @@ def load(root: Path | None = None, env: dict[str, str] | None = None) -> Config:
         protected_after_specs=tuple(gates.get("protected_after_specs", ())),
         evidence_port=int(evidence.get("port", 8000)),
         evidence_pages=tuple(evidence.get("pages", ("/",))),
+        image=env.get("ADLC_IMAGE") or raw.get("ci", {}).get("image", "adlc-ci:local"),
         scenario=replay.get("scenario", "NIM-1"),
         candidate=env.get("ADLC_REPLAY_CANDIDATE") or replay.get("candidate", "good"),
         candidate_story=env.get("ADLC_REPLAY_STORY") or replay.get("candidate_story", "1.1"),

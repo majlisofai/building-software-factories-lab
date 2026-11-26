@@ -211,6 +211,8 @@ class Handler(BaseHTTPRequestHandler):
             d["protected"][body["name"]] = body
             return 201, body, None
         if m := re.match(r"^/variables(?:/(.+))?$", sub):
+            if method == "GET" and not m.group(1):
+                return 200, list(d["variables"].values()), None
             if method == "PUT" and m.group(1) not in d["variables"]:
                 return 404, {"message": "404 Variable Not Found"}, None
             d["variables"][body["key"]] = body
@@ -221,6 +223,12 @@ class Handler(BaseHTTPRequestHandler):
             return 201, tok, None
         if sub == "/ci/lint" and method == "POST":
             return 200, _lint(body.get("content", "")), None
+        if sub == "/repository/branches" and method == "GET":
+            names = subprocess.run(["git", "branch", "--list", "--format=%(refname:short)"], cwd=self.store.repo,
+                                   capture_output=True, text=True).stdout.split() if self.store.repo else []
+            s = q.get("search", "")
+            keep = (lambda n: n.startswith(s[1:])) if s.startswith("^") else (lambda n: s in n)
+            return 200, [{"name": n} for n in names if keep(n)], None
         if m := re.match(r"^/repository/files/(.+)/raw$", sub):
             if not self.store.repo:
                 return 404, {"message": "404 File Not Found"}, None

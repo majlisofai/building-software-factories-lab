@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -98,19 +99,62 @@ def cmd_intent_lint(cfg: Config, args: argparse.Namespace) -> int:
 def cmd_ticket(cfg: Config, args: argparse.Namespace) -> int:
     path = _intent_path(cfg, args.path)
     if cmd_intent_lint(cfg, args):
-        print("fix intent.md first: the issue is the requester's sign-off")
+        print("fix intent.md first: the requester signs the issue made from it")
         return 1
     gl = connect(cfg)
     text = path.read_text(encoding="utf-8")
     gl.ensure_labels({name: color for name, color in LABELS.values()})
-    issue = gl.create_issue(lint.title_of(text), text, [label("ready")])
+    issue = gl.create_issue(lint.title_of(text), text, [label("draft")])
     interview = path.parent / "interview.md"
     if interview.exists():
         gl.comment_issue(issue["iid"], "Interview transcript (intake):\n\n" + interview.read_text(encoding="utf-8"))
-    print(f"issue #{issue['iid']} created with label {label('ready')}: {issue['web_url']}")
-    print("The pipeline picks it up at the next pickup (schedule), or now: make trigger ISSUE="
-          f"{issue['iid']}")
+    print(f"issue #{issue['iid']} created with label {label('draft')}: {issue['web_url']}")
+    print(f"The requester reads it on GitLab and signs it by adding the label {label('ready')} (in the "
+          f"GitLab UI, or: make ready ISSUE={issue['iid']}). Pickup ignores drafts.")
     return 0
+
+
+def cmd_ready(cfg: Config, args: argparse.Namespace) -> int:
+    """The requester's sign-off: adlc::draft (or adlc::blocked after a fix) -> adlc::ready."""
+    gl = connect(cfg)
+    gl.ensure_labels({name: color for name, color in LABELS.values()})
+    issue = gl.issue(args.issue)
+    problems = lint.intent(issue.get("description") or "")
+    if problems:
+        for p in problems:
+            print(f"  - {p}")
+        print(f"#{args.issue}: the description does not lint as intent.md; fix it before signing")
+        return 1
+    # adlc:: labels are one state; GitLab CE does not make scoped labels exclusive, so swap explicitly
+    others = [label(n) for n in LABELS if n != "ready" and label(n) in issue["labels"]]
+    gl.update_issue(args.issue, add=[label("ready")], remove=others)
+    print(f"#{args.issue} labelled {label('ready')}: the next pickup takes it (or now: make trigger "
+          f"ISSUE={args.issue})")
+    return 0
+
+
+def cmd_specs_lint(cfg: Config, args: argparse.Namespace) -> int:
+    """The specs job's lint on adlc/<iid>/specs.md in this checkout: acceptance test files exist and
+    evidence scenarios name subscribers of the seed-42 sample data."""
+    iid = args.issue or repo.iid_from_branch(repo.current_branch(cfg.root))
+    if not iid:
+        print("which issue? pass ISSUE=<iid> (or check out its adlc/<iid>-... branch)")
+        return 1
+    path = cfg.root / f"adlc/{iid}/specs.md"
+    if not path.exists():
+        print(f"{path.relative_to(cfg.root)} not found: check out the issue branch after the specs job")
+        return 1
+    text = path.read_text(encoding="utf-8")
+    problems = lint.specs(text, cfg.root, stages.sample_subscribers(stages.sample_data(cfg.root)))
+    items = lint.open_items(text)
+    for p in problems:
+        print(f"  - {p}")
+    for q in items.blocking:
+        print(f"  open question (blocking) {q}")
+    for q in items.questions:
+        print(f"  open question: {q}")
+    print(f"{path.name}: OK" if not problems else f"{path.name}: {len(problems)} problem(s)")
+    return 1 if problems else 0
 
 
 def cmd_tickets(cfg: Config, args: argparse.Namespace) -> int:
@@ -186,26 +230,36 @@ def cmd_project_setup(cfg: Config, args: argparse.Namespace) -> int:
     gl.protect_branch("adlc/*", push=DEVELOPER, merge=DEVELOPER)
     print(f"protected   {cfg.default_branch} (push, merge: Maintainers; no force push), "
           "adlc/* (push, merge: Developers; no force push)")
-    if args.reuse_token:
-        token = cfg.gitlab_token
+    existing = set() if args.force else gl.variable_keys()
+    keep = "kept (exists; FORCE=1 overwrites)"
+    variables: list[tuple[str, str, bool, bool]] = []
+    if "ADLC_GITLAB_TOKEN" in existing:
+        print(f"token       ADLC_GITLAB_TOKEN {keep}")
+    elif args.reuse_token:
+        variables.append(("ADLC_GITLAB_TOKEN", cfg.gitlab_token, True, True))
         print("token       ADLC_GITLAB_TOKEN = your token (--reuse-token); it can merge if you are a Maintainer")
     else:
         from datetime import date, timedelta
 
         t = gl.create_project_token("adlc-factory", ["api", "write_repository"], DEVELOPER,
                                     (date.today() + timedelta(days=360)).isoformat())
-        token = t["token"]
+        variables.append(("ADLC_GITLAB_TOKEN", t["token"], True, True))
         print("token       project access token adlc-factory (Developer, api + write_repository)")
-    variables = [("ADLC_GITLAB_TOKEN", token, True, True),
-                 ("ADLC_AGENT", cfg.env.get("ADLC_AGENT") or "replay", False, False),
-                 ("ADLC_IMAGE", cfg.env.get("ADLC_IMAGE") or "adlc-ci:local", False, False)]
+    image_from = "env ADLC_IMAGE" if cfg.env.get("ADLC_IMAGE") else "adlc.toml [ci] image"
+    variables += [("ADLC_AGENT", cfg.env.get("ADLC_AGENT") or "replay", False, False),
+                  ("ADLC_IMAGE", cfg.image, False, False)]
+    variables += [(k, v, False, False) for k, v in sorted(cfg.env.items()) if k.startswith("ADLC_MODEL") and v]
     if args.ci_gitlab_url:
         variables.append(("ADLC_GITLAB_URL", args.ci_gitlab_url, False, False))
     if cfg.env.get("OPENROUTER_API_KEY"):
         variables.append(("OPENROUTER_API_KEY", cfg.env["OPENROUTER_API_KEY"], True, True))
     for key, value, masked, protected in variables:
+        if key in existing:
+            print(f"variable    {key} {keep}")
+            continue
         gl.set_variable(key, value, masked=masked, protected=protected)
-        print(f"variable    {key}" + (" (masked, protected)" if masked else f" = {value}"))
+        note = f" (from {image_from}; set ADLC_IMAGE to the class registry image)" if key == "ADLC_IMAGE" else ""
+        print(f"variable    {key}" + (" (masked, protected)" if masked else f" = {value}{note}"))
     if not args.no_schedule:
         cmd_schedule(cfg, argparse.Namespace(cron=args.cron))
     return 0
@@ -292,9 +346,14 @@ def cmd_reconcile(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def _collect(cfg: Config, gl: GitLab) -> tuple[list, dict, dict, list]:
+    """Issues, the latest MR per issue, every run's ledger records per issue, and rejected MRs.
+
+    A re-run works on a new branch (adlc/<iid>-<slug>-r2, ...), so each issue's ledger is read from
+    every adlc/<iid>-* branch and the default branch (merged runs), and records seen twice are kept once."""
     issues = [i for i in gl.issues(state="all") if any(lb.startswith("adlc::") for lb in i["labels"])]
+    all_mrs = sorted(gl.merge_requests("all"), key=lambda m: m["iid"])
     mrs: dict[int, dict] = {}
-    for m in sorted(gl.merge_requests("all"), key=lambda m: m["iid"]):
+    for m in all_mrs:
         iid = repo.iid_from_branch(m["source_branch"])
         if iid:
             mrs[iid] = m
@@ -302,18 +361,24 @@ def _collect(cfg: Config, gl: GitLab) -> tuple[list, dict, dict, list]:
     rejections = []
     for i in issues:
         iid = i["iid"]
-        refs = [mrs[iid]["source_branch"]] if iid in mrs else []
-        refs.append(cfg.default_branch)
-        for ref in refs:
+        seen: dict[str, dict] = {}
+        for ref in [*gl.branches(f"^adlc/{iid}-"), cfg.default_branch]:
             try:
-                ledgers[iid] = ledger.read_text(gl.raw_file(f"adlc/{iid}/ledger.jsonl", ref).decode())
-                break
+                text = gl.raw_file(f"adlc/{iid}/ledger.jsonl", ref).decode()
             except GitLabError:
                 continue
-        if label("rejected") in i["labels"]:
-            notes = [n["body"] for n in gl.issue_notes(iid) if "ADLC · rejected" in n["body"]]
-            reason = notes[-1].split("Reason:", 1)[-1].strip() if notes else ""
-            rejections.append({"issue": iid, "reason": reason})
+            for rec in ledger.read_text(text):
+                seen.setdefault(json.dumps(rec, sort_keys=True), rec)
+        if seen:
+            ledgers[iid] = sorted(seen.values(), key=lambda r: r.get("started_at") or "")
+        notes = None
+        for m in all_mrs:
+            if m["state"] != "closed" or repo.iid_from_branch(m["source_branch"]) != iid:
+                continue
+            notes = notes if notes is not None else [n["body"] for n in gl.issue_notes(iid)
+                                                     if "ADLC · rejected" in n["body"]]
+            reason = next((n.split("Reason:", 1)[-1].strip() for n in reversed(notes) if m["web_url"] in n), "")
+            rejections.append({"issue": iid, "mr": m["iid"], "reason": reason or "no reason recorded"})
     return issues, mrs, ledgers, rejections
 
 
@@ -368,8 +433,10 @@ def main(argv: list[str] | None = None) -> int:
     add("intake", cmd_intake, "interview with Mary; writes intake/intent.md and interview.md",
         (("--recorded",), {"action": "store_true", "help": "replay: use the recorded answers"}))
     add("intent-lint", cmd_intent_lint, "check intent.md", (("path",), {"nargs": "?"}))
-    add("ticket", cmd_ticket, "create the GitLab issue from intent.md (label adlc::ready)",
+    add("ticket", cmd_ticket, "create the GitLab issue from intent.md (label adlc::draft)",
         (("path",), {"nargs": "?"}))
+    add("ready", cmd_ready, "the requester signs an issue: label adlc::ready (removes adlc::draft)",
+        (("--issue",), {"type": int, "required": True}))
     add("tickets", cmd_tickets, "list issues by adlc:: label")
     add("ci-lint", cmd_ci_lint, "validate .gitlab-ci.yml with the GitLab CI lint API")
     add("trigger", cmd_trigger, "run the pickup pipeline now for one issue",
@@ -380,7 +447,10 @@ def main(argv: list[str] | None = None) -> int:
     add("project-setup", cmd_project_setup, "labels, protected branches, factory token, CI/CD variables, schedule",
         (("--ci-gitlab-url",), {"default": None, "help": "GitLab URL as CI jobs reach it"}),
         (("--reuse-token",), {"action": "store_true", "help": "use your token instead of a Developer bot token"}),
-        (("--no-schedule",), {"action": "store_true"}), (("--cron",), {"default": "*/10 * * * *"}))
+        (("--no-schedule",), {"action": "store_true"}), (("--cron",), {"default": "*/10 * * * *"}),
+        (("--force",), {"action": "store_true", "help": "overwrite CI/CD variables that already exist"}))
+    add("specs-lint", cmd_specs_lint, "check adlc/<iid>/specs.md in this checkout (as the specs job does)",
+        issue_opt)
     add("pickup", cmd_pickup, "take the oldest adlc::ready issue and start its pipeline", issue_opt, no_push,
         (("--no-pipeline",), {"action": "store_true"}))
     add("checkout", cmd_checkout, "check out an issue branch at its latest commit (CI)", issue_opt)

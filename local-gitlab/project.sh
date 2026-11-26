@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# usage: local-gitlab/project.sh <path-to-git-checkout> [ref]
-# Create (or reuse) root/nimbus-factory on local GitLab, set its CI/CD variables, force-push <ref>
+# usage: [ADLC_PROJECT_NAME=nimbus-factory] local-gitlab/project.sh <path-to-git-checkout> [ref]
+# Create (or reuse) root/$ADLC_PROJECT_NAME on local GitLab, set its CI/CD variables, force-push <ref>
 # (default HEAD) to main plus all tags, and record ADLC_PROJECT in .adlc/local-gitlab.env.
+# OPENROUTER_API_KEY is set by project-setup (masked and protected), not here.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ENV_FILE="$ROOT/.adlc/local-gitlab.env"
-PROJECT_PATH=root/nimbus-factory
-PROJECT_ENC=root%2Fnimbus-factory
+PROJECT_NAME=${ADLC_PROJECT_NAME:-nimbus-factory}
+PROJECT_PATH=root/$PROJECT_NAME
+PROJECT_ENC=root%2F$PROJECT_NAME
 JOB_GITLAB_URL=http://gitlab:8929
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
@@ -30,7 +32,6 @@ set -a
 . "$ENV_FILE"
 set +a
 : "${ADLC_GITLAB_URL:?missing in $ENV_FILE}" "${ADLC_GITLAB_TOKEN:?missing in $ENV_FILE}"
-OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
 
 BODY=$(mktemp)
 trap 'rm -f "$BODY"' EXIT
@@ -50,8 +51,8 @@ case $status in
   200) echo "Reusing project $PROJECT_PATH" ;;
   404)
     status=$(api POST /projects \
-      --data-urlencode name=nimbus-factory \
-      --data-urlencode path=nimbus-factory \
+      --data-urlencode "name=$PROJECT_NAME" \
+      --data-urlencode "path=$PROJECT_NAME" \
       --data-urlencode default_branch=main \
       --data-urlencode visibility=private \
       --data-urlencode initialize_with_readme=false)
@@ -62,28 +63,31 @@ case $status in
 esac
 PROJECT_ID=$(json_field id)
 
-# set_var KEY VALUE MASKED: update the project variable, or create it when absent.
+# set_var KEY VALUE: create the project variable when absent; an existing one is kept (FORCE=1 overwrites).
 set_var() {
-  local key=$1 value=$2 masked=$3 status
-  local args=(--data-urlencode "value=$value" --data-urlencode "masked=$masked"
+  local key=$1 value=$2 status
+  local args=(--data-urlencode "value=$value" --data-urlencode masked=false
     --data-urlencode protected=false --data-urlencode raw=true)
-  status=$(api PUT "/projects/$PROJECT_ID/variables/$key" "${args[@]}")
-  if [[ $status == 404 ]]; then
+  status=$(api GET "/projects/$PROJECT_ID/variables/$key")
+  if [[ $status == 200 && -z ${FORCE:-} ]]; then
+    echo "  CI/CD variable $key kept (exists; FORCE=1 overwrites)"
+    return
+  fi
+  if [[ $status == 200 ]]; then
+    status=$(api PUT "/projects/$PROJECT_ID/variables/$key" "${args[@]}")
+  else
     status=$(api POST "/projects/$PROJECT_ID/variables" --data-urlencode "key=$key" "${args[@]}")
   fi
   [[ $status == 200 || $status == 201 ]] || fail "variable $key" "$status"
-  if [[ $masked == true ]]; then echo "  CI/CD variable $key (masked)"; else echo "  CI/CD variable $key"; fi
+  echo "  CI/CD variable $key = $value"
 }
 
-# Variables first, so the pipeline triggered by the push already sees them.
+# Variables first, so the pipeline triggered by the push already sees them. The factory's token and
+# OPENROUTER_API_KEY are set by project-setup (masked, protected).
 echo "Setting CI/CD variables"
-set_var ADLC_GITLAB_TOKEN "$ADLC_GITLAB_TOKEN" true
-set_var ADLC_GITLAB_URL "$JOB_GITLAB_URL" false
-set_var ADLC_AGENT replay false
-set_var ADLC_IMAGE "${ADLC_IMAGE:-adlc-ci:local}" false
-if [[ -n $OPENROUTER_API_KEY ]]; then
-  set_var OPENROUTER_API_KEY "$OPENROUTER_API_KEY" true
-fi
+set_var ADLC_GITLAB_URL "$JOB_GITLAB_URL"
+set_var ADLC_AGENT "${ADLC_AGENT:-replay}"
+set_var ADLC_IMAGE "${ADLC_IMAGE:-adlc-ci:local}"
 
 # Allow re-running with new history: force pushes to the protected main branch.
 allow_force_push() {
@@ -99,7 +103,8 @@ echo "Pushing $REF to main and all tags"
 # One push: a tags-only glob push fails when the checkout has no tags.
 git -C "$SRC" -c credential.helper= push --force "$remote" "$REF:refs/heads/main" 'refs/tags/*:refs/tags/*'
 
-status=$(api PUT "/projects/$PROJECT_ID" --data-urlencode default_branch=main)
+# Real agent stages (specs, plan, build) can run longer than GitLab's default 1 h job timeout.
+status=$(api PUT "/projects/$PROJECT_ID" --data-urlencode default_branch=main --data-urlencode build_timeout=14400)
 [[ $status == 200 ]] || fail "PUT /projects/$PROJECT_ID" "$status"
 allow_force_push
 

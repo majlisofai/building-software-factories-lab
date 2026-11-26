@@ -23,6 +23,9 @@ from urllib.request import Request, urlopen
 from factory.config import Config
 
 OPENROUTER = "https://openrouter.ai/api"
+# BMad's skills commit their work; a CI container has no git identity, so the agent gets one.
+GIT_IDENTITY = {"GIT_AUTHOR_NAME": "ADLC agent", "GIT_AUTHOR_EMAIL": "agent@adlc.local",
+                "GIT_COMMITTER_NAME": "ADLC agent", "GIT_COMMITTER_EMAIL": "agent@adlc.local"}
 
 
 @dataclass
@@ -106,7 +109,7 @@ def run(cfg: Config, prompt: str, stage: str, cwd: Path, model: str | None = Non
         # one "=" argument: --allowedTools is variadic and would swallow the prompt otherwise
         cmd.append("--allowedTools=" + ",".join(cfg.allowed_tools))
     cmd.append(prompt)
-    env = {**os.environ, **cfg.env, **model_env(cfg, model)}
+    env = {**GIT_IDENTITY, **os.environ, **cfg.env, **model_env(cfg, model)}
     key = cfg.env.get("OPENROUTER_API_KEY", "")
     before = openrouter_usage(key)
     started = time.monotonic()

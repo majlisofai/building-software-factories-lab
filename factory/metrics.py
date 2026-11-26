@@ -117,7 +117,8 @@ def render_failures(m: dict[str, Any], rejections: list[dict]) -> str:
     ]
     lines += [f"| #{b['issue']} | {b['stage']} | {b['story'] or ''} | {b['verdict']} | "
               f"{b['reason'][:100].replace('|', '/')} | ? |" for b in m["blocked"]]
-    lines += [f"| #{r['issue']} | approver | | rejected | {r['reason'][:100].replace('|', '/')} | ? |"
+    lines += [f"| #{r['issue']} | approver |{' !' + str(r['mr']) if r.get('mr') else ''} | rejected | "
+              f"{r['reason'][:100].replace('|', '/')} | ? |"
               for r in rejections]
     if not m["blocked"] and not rejections:
         lines.append("| - | - | - | - | no failures yet | |")

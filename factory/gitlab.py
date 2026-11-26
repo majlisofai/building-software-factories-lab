@@ -170,6 +170,9 @@ class GitLab:
             "name": name, "push_access_level": push, "merge_access_level": merge,
             "allow_force_push": allow_force_push})
 
+    def variable_keys(self) -> set[str]:
+        return {v["key"] for v in self._all(self._p("/variables"), {})}
+
     def set_variable(self, key: str, value: str, masked: bool = False, protected: bool = False) -> dict:
         data = {"key": key, "value": value, "masked": masked, "protected": protected}
         try:
@@ -208,6 +211,10 @@ class GitLab:
 
     def ci_lint(self, content: str) -> dict:
         return self.request("POST", self._p("/ci/lint"), {"content": content})
+
+    def branches(self, search: str) -> list[str]:
+        """Branch names matching GitLab's branch search (`^prefix` anchors at the start)."""
+        return [b["name"] for b in self._all(self._p("/repository/branches"), {"search": search})]
 
     def raw_file(self, path: str, ref: str) -> bytes:
         return self.request("GET", self._p(f"/repository/files/{quote(path, safe='')}/raw"),

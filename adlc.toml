@@ -27,6 +27,9 @@ fast = "deepseek/deepseek-v4.1-flash"        # the Haiku slot (background and sm
 escalate = "moonshotai/kimi-k3.1-pro"        # build retry after blocked / failed verification
 review = "deepseek/deepseek-v4.1-flash"      # the plan reviewer: a different model from plan
 
+[specs]
+lint_fix_rounds = 1                  # specs agent re-runs with the specs lint report before the job fails
+
 [review]
 max_revise_loops = 2                 # plan re-runs with the reviewer's findings before failing
 
@@ -59,6 +62,11 @@ protected = [
 ]
 # Written by the specs job, then frozen: builds may not change them.
 protected_after_specs = ["tests/acceptance/**"]
+
+[ci]
+# The CI image the jobs run in (env/CI variable: ADLC_IMAGE). project-setup stores it as ADLC_IMAGE;
+# a class sets its registry image here or in the environment.
+image = "adlc-ci:local"
 
 [evidence]
 port = 8000
