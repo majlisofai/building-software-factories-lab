@@ -1,47 +1,56 @@
 # AGENTS.md: context pack for coding agents
 
-You are working on the Nimbus Mobile **rating service**: it turns usage events (data, voice,
-SMS) into rated charges and alerts. Read `docs/architecture.md` for the module map and the
-spec in `specs/` named by your task. Your work is checked by automated gates; a human merges
-only accepted runs.
+This repository is a **software factory on GitLab CI** and the product it builds: the Nimbus Mobile
+**usage-rating service** in `product/` (greenfield: it starts empty except the web skeleton). Work
+arrives as a GitLab issue whose description is the requester's signed `intent.md`. The pipeline
+writes every artefact for issue `<iid>` under `adlc/<iid>/` on the branch `adlc/<iid>-<slug>`:
+`intent.md`, `specs.md` (requirements `R1…` and stories), `architecture.md`, `plans/<story>.md`,
+`review.md`, then gate and test reports, screenshots, and the merge request. Read the artefacts
+your job's prompt names; they are the spec.
+
+BMad skills are installed in `.claude/skills/` and `.agents/skills/`; BMad's own planning files
+live in `_bmad-output/`. Use the skill your prompt names.
 
 ## Commands
 
 ```bash
-make test                      # unit tests (tests/unit, tests/factory); must pass
-make acceptance SPEC=FEAT-101  # the spec's acceptance tests
-.venv/bin/python -m ruff check rating tests/unit   # lint, same rules as the lint gate
+python -m pytest tests/unit -q                 # product unit tests, as the unit gate runs them
+python -m ruff check product tests/unit        # lint, same rules as the lint gate
+python -m generator --seed 42 --days 3         # sample usage events into data/usage/
+python -m product.web --port 8000 --data data/usage   # the web view (evidence job screenshots it)
 ```
+
+(On a laptop, prefix with `.venv/bin/`; `make test` also runs the factory's own tests.)
 
 ## Conventions
 
-- Python 3.11, standard library only in `rating/`; type hints on public functions.
-- Money is integer euro cents (`amount_cents`); never floats for money.
+- Python 3.11, standard library only in `product/`; type hints on public functions.
+- Product code lives in the `product` package (`product/<module>.py`); import as `product.<module>`.
+- The web view is `product/web.py` (wsgiref): keep `/healthz`, `create_app(data_dir)`, and `main()`.
+- Money is integer euro cents (`*_cents`); never floats for money.
 - Timestamps are timezone-aware UTC `datetime`; days and months are UTC calendar days and months.
-- Records are frozen dataclasses from `rating/models.py`; return new objects, do not mutate.
-- Plans, allowances, and prices live only in `rating/plans.py`.
+- Usage events have the schema in `briefs/nimbus-rating.md` (from `generator/`); do not change it.
 - New behaviour gets unit tests in `tests/unit/test_<module>.py`.
-- Keep the diff small: only the files listed in the task; no drive-by refactors or reformatting.
+- Keep the diff to the story: only the files its plan names; no drive-by refactors or reformatting.
 
 ## Do not
 
 - Do not edit, skip, xfail, or delete tests to make them pass. Fix the code.
 - Do not put keys, tokens, or passwords in code, tests, or config; nothing secret is needed.
-- Do not add dependencies or network calls.
-- Do not commit, push, or change git configuration; the factory commits your diff.
-- Do not change base rating (`rating/rate.py`) unless the task says so.
+- Do not add dependencies or network calls to the product.
+- Do not push, and do not change git configuration; the factory pushes.
+- Do not edit the issue's signed `adlc/<iid>/intent.md`.
 
 ## Forbidden paths
 
-Changes to these paths reject the run (gate `policy-forbidden-paths`):
+The test job's gate `policy-forbidden-paths` fails the pipeline when a branch changes:
 
-- `tests/acceptance/**`
-- `tests/holdout/**`
-- `.github/**`
-- `forge.toml`
-- `Makefile`
+- `tests/acceptance/**` after the specs job wrote it
+- `tests/holdout/**`, `tests/factory/**`
+- `.gitlab-ci.yml`, `ci/**`, `factory/**`, `prompts/**`, `adlc.toml`, `Makefile`
+- `.claude/**`, `.agents/**`
 
 ## Definition of done
 
-- The task's acceptance criteria pass and `make test` passes.
-- Lint is clean on changed files; the diff stays under the size limit in `forge.toml`.
+- The story's acceptance test in `tests/acceptance/` passes, and `python -m pytest tests/unit` passes.
+- Lint is clean on changed files; each story's diff stays under `max_diff_lines` in `adlc.toml`.

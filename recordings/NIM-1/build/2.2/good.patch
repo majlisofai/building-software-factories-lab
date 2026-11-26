@@ -1,0 +1,95 @@
+adlc-replay-status: built
+diff --git a/product/bill.py b/product/bill.py
+new file mode 100644
+index 0000000..d963f78
+--- /dev/null
++++ b/product/bill.py
+@@ -0,0 +1,46 @@
++"""Monthly bill per subscriber with a masked subscriber token.
++
++    export_bills(monthly_bills(charges, "2026-03"))
++
++The raw token never appears in a Bill or in the export: only `mask(token)` does.
++"""
++
++from __future__ import annotations
++
++import json
++from collections.abc import Iterable
++from dataclasses import asdict, dataclass
++
++from product.models import RatedCharge
++from product.plans import EVENT_TYPES, HOME_COUNTRY
++
++
++def mask(token: str) -> str:
++    """sub_1a2b3c4d5e -> sub_******4d5e: keep the sub_ prefix and the last 4 characters."""
++    return "sub_" + "*" * max(len(token) - 8, 0) + token[-4:]
++
++
++@dataclass(frozen=True)
++class Bill:
++    subscriber_masked: str
++    month: str
++    lines: dict[str, int]
++    roaming_cents: int
++    total_cents: int
++
++
++def monthly_bills(charges: Iterable[RatedCharge], month: str) -> list[Bill]:
++    per_sub: dict[str, list[RatedCharge]] = {}
++    for charge in charges:
++        if charge.started_at.strftime("%Y-%m") == month:
++            per_sub.setdefault(charge.subscriber, []).append(charge)
++    bills = []
++    for token, own in per_sub.items():
++        lines = {t: sum(c.amount_cents for c in own if c.type == t) for t in EVENT_TYPES}
++        roaming = sum(c.amount_cents for c in own if c.country != HOME_COUNTRY)
++        bills.append(Bill(mask(token), month, lines, roaming, sum(lines.values())))
++    return sorted(bills, key=lambda b: b.subscriber_masked)
++
++
++def export_bills(bills: Iterable[Bill]) -> str:
++    return json.dumps([asdict(b) for b in bills], indent=2, sort_keys=True)
+diff --git a/tests/unit/test_bill.py b/tests/unit/test_bill.py
+new file mode 100644
+index 0000000..25e6ad9
+--- /dev/null
++++ b/tests/unit/test_bill.py
+@@ -0,0 +1,36 @@
++import json
++from datetime import datetime, timezone
++
++from product.bill import export_bills, mask, monthly_bills
++from product.models import RatedCharge
++
++TOKEN = "sub_1a2b3c4d5e"
++
++
++def ch(event_id, type_, cents, month=3, country="NL", sub=TOKEN):
++    at = datetime(2026, month, 2, 10, tzinfo=timezone.utc)
++    return RatedCharge(event_id, sub, "S", type_, at, country, 1.0, cents)
++
++
++def test_mask():
++    assert mask(TOKEN) == "sub_******4d5e"
++
++
++def test_lines_roaming_and_total():
++    charges = [ch("a", "data", 100), ch("b", "data", 250, country="DE"), ch("c", "voice", 7),
++               ch("d", "sms", 10), ch("e", "data", 999, month=4)]
++    [bill] = monthly_bills(charges, "2026-03")
++    assert bill.lines == {"data": 350, "voice": 7, "sms": 10}
++    assert (bill.roaming_cents, bill.total_cents, bill.month) == (250, 367, "2026-03")
++
++
++def test_sorted_by_masked_token():
++    bills = monthly_bills([ch("a", "sms", 1, sub="sub_ffff00000b"), ch("b", "sms", 1, sub="sub_ffff00000a")],
++                          "2026-03")
++    assert [b.subscriber_masked for b in bills] == ["sub_******000a", "sub_******000b"]
++
++
++def test_export_has_no_raw_token():
++    out = export_bills(monthly_bills([ch("a", "data", 100)], "2026-03"))
++    assert TOKEN not in out
++    assert json.loads(out)[0]["subscriber_masked"] == "sub_******4d5e"

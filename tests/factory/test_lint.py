@@ -1,0 +1,83 @@
+from pathlib import Path
+
+from factory import lint
+
+REC = Path(__file__).resolve().parents[2] / "recordings" / "NIM-1"
+
+
+def test_recorded_artefacts_lint():
+    assert lint.intent((REC / "intake/intent.md").read_text()) == []
+    specs = (REC / "specs/specs.md").read_text()
+    assert lint.specs(specs) == []
+    assert lint.architecture((REC / "plan/architecture.md").read_text()) == []
+    for story in ("1.1", "1.2", "2.1", "2.2", "3.1"):
+        assert lint.plan((REC / f"plan/plans/{story}.md").read_text(), story) == []
+    assert lint.review((REC / "review/review.md").read_text(), lint.requirement_ids(specs)) == []
+
+
+def test_intent_problems():
+    text = "# T\n\n## Problem\nTODO\n\n## Requirements\n- fast\n\n## Assumptions\n- untagged\n"
+    problems = lint.intent(text)
+    assert any("Users" in p for p in problems)
+    assert any("at least 4 bullets" in p for p in problems)
+    assert any("no concrete value" in p for p in problems)
+    assert any("not tagged" in p for p in problems)
+    assert any("placeholder 'TODO'" in p for p in problems)
+
+
+def test_specs_problems():
+    text = (REC / "specs/specs.md").read_text()
+    broken = text.replace("- covers: R5", "- covers: R42").replace("(source: intent Requirements 3)", "")
+    problems = lint.specs(broken)
+    assert any("unknown requirement R42" in p for p in problems)
+    assert any("R5 is covered by no story" in p for p in problems)
+    assert any("R3 has no '(source" in p for p in problems)
+
+
+def test_stories_and_build_order():
+    items = lint.stories((REC / "specs/specs.md").read_text())
+    assert [s.id for s in items] == ["1.1", "1.2", "2.1", "2.2", "3.1"]
+    assert items[0].after == [] and items[0].test == "tests/acceptance/test_story_1_1.py"
+    order = [s.id for s in lint.build_order(list(reversed(items)))]
+    assert order.index("1.1") < order.index("1.2") < order.index("3.1")
+
+
+def test_plan_status_and_review_verdict():
+    plan = (REC / "plan/plans/1.1.md").read_text()
+    assert lint.plan(lint.set_status(plan, "blocked"), "1.1")[0].startswith("plan 1.1: status is 'blocked'")
+    review = "# R\n\nVerdict: revise\n\n## Findings\n- [R2] (high) misses roaming\n- vague finding\n"
+    assert lint.verdict(review) == "revise"
+    assert lint.findings(review)[0].startswith("[R2]")
+    assert any("not tied" in p for p in lint.review(review, ["R1", "R2"]))
+
+
+SPECS = (REC / "specs/specs.md").read_text()
+
+
+def test_specs_done_when_needs_a_value():
+    broken = SPECS.replace("The bill export contains 0 raw subscriber tokens.", "Bills look right.")
+    assert any("done-when check" in p for p in lint.specs(broken))
+
+
+def test_blocking_open_question_and_unknown_fail_the_lint():
+    blocked = SPECS + "\n## Notes\n- Open question: what is a day for roaming? (blocks 2.1)\n- Assumption: UTC\n"
+    problems = lint.specs(blocked)
+    assert any("open question blocks story 2.1" in p for p in problems)
+    items = lint.open_items(blocked)
+    assert items.assumptions == ["UTC"] and items.questions == []
+    unknown = SPECS.replace("- after: none\n", "- after: none\n- unknown: which plans exist?\n", 1)
+    assert any("blocks story 1.1: which plans exist?" in p for p in lint.specs(unknown))
+    open_only = SPECS + "\n## Notes\n- Open question: should alerts be resent?\n"
+    assert lint.specs(open_only) == [] and lint.open_items(open_only).questions == ["should alerts be resent?"]
+
+
+def test_evidence_scenarios():
+    text = SPECS + ("\n## Evidence scenarios\n"
+                    "- **E1** Subscriber at the roaming cap (R6) — path: `/subscribers/sub_1` — look for: 500 cents\n"
+                    "- **E2** bad line\n"
+                    "- **E3** Ghost (R99) — path: `/` — look for: nothing\n")
+    found, errors = lint.scenarios(text)
+    assert [s.id for s in found] == ["E1", "E3"] and found[0].requirements == ["R6"]
+    problems = lint.specs(text)
+    assert any("evidence scenario 2" in p for p in problems)
+    assert any("E3 names unknown requirement R99" in p for p in problems)

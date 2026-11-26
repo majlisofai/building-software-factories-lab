@@ -1,0 +1,2 @@
+# The evidence stage's browser (the CI image has it). Locally: make setup-evidence
+playwright==1.65.2

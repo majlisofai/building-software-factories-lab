@@ -1,0 +1,84 @@
+"""Factory tests: a throw-away git copy of this repo and the fake GitLab API (no network, no agent)."""
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from factory import config, fakegitlab, stages
+from factory.gitlab import GitLab
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd,
+                          check=True, capture_output=True, text=True).stdout
+
+
+def make_copy(dest: Path) -> Path:
+    """The working tree (tracked + untracked, not ignored) as a fresh repo on main."""
+    files = _git(REPO, "ls-files", "--cached", "--others", "--exclude-standard").splitlines()
+    for rel in files:
+        src = REPO / rel
+        if src.is_file() and not rel.startswith((".claude/", ".agents/")):
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest / rel)
+    _git(dest, "init", "-q", "-b", "main")
+    _git(dest, "add", "-A")
+    _git(dest, "commit", "-q", "-m", "start")
+    return dest
+
+
+class Factory:
+    """A repo copy wired to a fake GitLab: cfg, client, store."""
+
+    def __init__(self, root: Path, **env: str):
+        self.root = root
+        self.store = fakegitlab.Store(repo=root)
+        self.url, self.server = fakegitlab.serve(self.store)
+        self.env = {"ADLC_GITLAB_URL": self.url, "ADLC_GITLAB_TOKEN": fakegitlab.TOKEN,
+                    "ADLC_PROJECT": str(fakegitlab.PROJECT_ID), "ADLC_AGENT": "replay", **env}
+        self.cfg = config.load(root, env=self.env)
+        self.gl = GitLab(self.url, fakegitlab.TOKEN, str(fakegitlab.PROJECT_ID))
+
+    def with_env(self, **env: str) -> config.Config:
+        return config.load(self.root, env={**self.env, **env})
+
+    def ticket(self) -> dict:
+        intent = (REPO / "recordings/NIM-1/intake/intent.md").read_text()
+        self.gl.ensure_labels({n: c for n, c in config.LABELS.values()})
+        return self.gl.create_issue("Nimbus Mobile usage-rating service", intent, [config.label("ready")])
+
+    def job(self, iid: int, branch: str, cfg: config.Config | None = None) -> stages.Job:
+        cfg = cfg or self.cfg
+        if subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.root, capture_output=True,
+                          text=True).stdout.strip() != branch:
+            _git(self.root, "checkout", "-q", branch)
+        return stages.Job(cfg, self.gl, iid, self.gl.issue(iid), branch, None)
+
+    def close(self) -> None:
+        self.server.shutdown()
+
+
+@pytest.fixture()
+def factory(tmp_path):
+    f = Factory(make_copy(tmp_path))
+    yield f
+    f.close()
+
+
+@pytest.fixture(scope="session")
+def reviewed(tmp_path_factory):
+    """One issue taken through pickup, specs, plan, review (replay); shared, read-only."""
+    f = Factory(make_copy(tmp_path_factory.mktemp("reviewed")))
+    issue = f.ticket()
+    started = stages.pickup(f.cfg, f.gl, None, start_pipeline=False)
+    job = f.job(issue["iid"], started["branch"])
+    for name in ("specs", "plan", "review"):
+        stages.RUNNERS[name](job)
+    f.reviewed_sha = _git(f.root, "rev-parse", "HEAD").strip()
+    f.iid, f.branch = issue["iid"], started["branch"]
+    yield f
+    f.close()

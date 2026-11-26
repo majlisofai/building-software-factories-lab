@@ -1,5 +1,5 @@
 # Building Software Factories lab: single entry point. Run `make` to list targets.
-# Protected: agents may not change this file.
+# Protected: builds may not change this file.
 
 .DEFAULT_GOAL := help
 SHELL := /bin/bash
@@ -7,31 +7,22 @@ SHELL := /bin/bash
 PY_BOOT ?= $(shell for p in python3.13 python3.12 python3.11 python3; do \
 	command -v $$p >/dev/null 2>&1 && $$p -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null \
 	&& { echo $$p; break; }; done)
-VENV   := .venv
-PY     := $(VENV)/bin/python
-FORGE  := $(PY) -m forge
+VENV    := .venv
+PY      := $(VENV)/bin/python
+FACTORY := $(PY) -m factory
 
-RUN    ?=
-TASK   ?=
-TASKS  ?=
-SPEC   ?=
-# AGENT only from the command line: some tools export AGENT=1 into the shell environment.
-# Use FORGE_AGENT for a shell-wide default.
-ifneq ($(origin AGENT),command line)
-AGENT :=
-endif
-run_arg   = $(if $(RUN),--run $(RUN))
-agent_arg = $(if $(AGENT),--agent "$(AGENT)")
+ISSUE ?=
+STAGE ?=
+issue_arg = $(if $(ISSUE),--issue $(ISSUE))
 
-.PHONY: help setup up down clean status urls test smoke generate venv \
-	demo report ledger spec-lint acceptance plan context-check \
-	run run-parallel worktrees transcript prune gate gate-all gates \
-	ci pr-report merge metrics failures holdout rerun
+.PHONY: help setup setup-evidence test smoke clean status bmad-install generate serve venv \
+	gitlab-up gitlab-down gitlab-token runner-register gitlab-project ci-image project-setup \
+	intake intent-lint ticket tickets ci-lint trigger pipeline schedule stage metrics failures
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} \
 		/^##@/ {printf "\n\033[1m%s\033[0m\n", substr($$0, 5)} \
-		/^[a-zA-Z_-]+:.*## / {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+		/^[a-zA-Z_-]+:.*## / {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@echo
 
 venv:
@@ -46,108 +37,92 @@ setup: ## Create .venv and install pinned requirements
 	$(PY) -m pip install -q -r requirements.txt
 	@$(PY) --version
 
-up: venv generate ## No services to start: generate data, check the environment, print paths
-	@$(FORGE) check-env
-	@$(FORGE) urls
+setup-evidence: venv ## Install Playwright + Chromium to run the evidence stage locally
+	$(PY) -m pip install -q -r requirements-evidence.txt
+	$(PY) -m playwright install chromium
 
-down: ## No services to stop (kept for the common command contract)
-	@echo "Nothing to stop: this lab runs no services."
-
-clean: ## Remove .forge/ (worktrees, ledger, transcripts), reports/ and data/usage/
-	@if [ -d .forge/worktrees ]; then for w in .forge/worktrees/*/; do \
-		[ -d "$$w" ] && git worktree remove --force "$$w"; done; fi; true
-	git worktree prune
-	rm -rf .forge reports data/usage
-
-status: venv ## Show branch, agent, data, runs, and spec status
-	@$(FORGE) status
-
-urls: venv ## Print report, ledger, metrics, and transcript paths
-	@$(FORGE) urls
-
-test: venv ## Unit tests (no network, no agent)
-	$(PY) -m pytest tests/unit tests/factory -q
+test: venv ## Unit tests: product, generator, factory with a fake GitLab API (no network, no agent)
+	$(PY) -m pytest tests/unit -q
 
 smoke: ## Host smoke checks from smoke-checks.txt
 	scripts/smoke-host.sh .
 
+clean: ## Remove reports/, data/usage/, intake/, offline GitLab state
+	rm -rf reports data/usage intake .adlc/offline
+
+status: venv ## Agent mode, recording, GitLab target, prompts, CI jobs
+	@$(FACTORY) status
+
+bmad-install: ## Reinstall the pinned BMad skills (.claude/skills, .agents/skills) and _bmad/ (needs network)
+	scripts/bmad-install.sh
+
 generate: venv ## Generate 3 days of usage for 500 subscribers (seed 42) into data/usage/
 	$(PY) -m generator --seed 42 --days 3
 
-##@ Lab 01: Factory floor
+serve: venv generate ## Run the product's web view on http://127.0.0.1:8000/
+	$(PY) -m product.web --port 8000 --data data/usage
 
-demo: venv ## Run FEAT-101-T1 with every replay candidate and gate each one
-	@$(FORGE) demo
+##@ Local GitLab (optional; Docker Desktop with >= 8 GB RAM)
 
-report: venv ## Print a gate report (RUN=<run_id>, default last run)
-	@$(FORGE) report $(run_arg)
+gitlab-up: ## Start GitLab CE + runner (local-gitlab/), wait until ready (first boot 3-10 min)
+	local-gitlab/up.sh
 
-ledger: venv ## List runs in .forge/runs.jsonl
-	@$(FORGE) ledger
+gitlab-down: ## Stop local GitLab (keeps data; local-gitlab/down.sh --purge deletes it)
+	local-gitlab/down.sh
 
-##@ Lab 02: Spec and context
+gitlab-token: ## Create a root API token, write .adlc/local-gitlab.env
+	local-gitlab/token.sh
 
-spec-lint: venv ## Lint a spec (SPEC=FEAT-102; all specs when empty)
-	@$(FORGE) spec-lint $(if $(SPEC),--spec $(SPEC))
+runner-register: ## Register the docker-executor runner (image adlc-ci:local)
+	local-gitlab/register-runner.sh
 
-acceptance: venv ## Run a spec's protected acceptance tests on main (SPEC=FEAT-102)
-	@$(FORGE) acceptance --spec $(SPEC)
+ci-image: ## Build the CI image adlc-ci:local from ci/Dockerfile
+	ci/build-image.sh
 
-plan: venv ## Write tasks/<spec>-T*.md from the spec's Tasks section (SPEC=FEAT-102)
-	@$(FORGE) plan --spec $(SPEC)
+gitlab-project: venv ## Create root/nimbus-factory, push this checkout (REF=HEAD), then project-setup
+	local-gitlab/project.sh . $(or $(REF),HEAD)
+	@$(FACTORY) project-setup --ci-gitlab-url http://gitlab:8929
 
-context-check: venv ## Check AGENTS.md has the required sections
-	@$(FORGE) context-check
+##@ Lab 01: Intake
 
-##@ Lab 03: Agent workers
+intake: venv ## Interview with Mary (bmad-agent-analyst): intake/intent.md + interview.md
+	@$(FACTORY) intake
 
-run: venv ## Run one task in a new worktree and gate it (TASK=FEAT-102-T1 [AGENT=replay:good])
-	@$(FORGE) run --task $(TASK) $(agent_arg)
+intent-lint: venv ## Check intake/intent.md: sections, concrete values, no TODO
+	@$(FACTORY) intent-lint
 
-run-parallel: venv ## Run tasks in parallel worktrees (TASKS="FEAT-102-T1 FEAT-102-T2" [AGENT=...])
-	@$(FORGE) run-parallel --tasks "$(TASKS)" $(agent_arg)
+ticket: venv ## Create the GitLab issue from intake/intent.md with label adlc::ready
+	@$(FACTORY) ticket
 
-worktrees: venv ## List run worktrees
-	@$(FORGE) worktrees
+tickets: venv ## List issues by adlc:: label
+	@$(FACTORY) tickets
 
-transcript: venv ## Print a run's agent transcript (RUN=<run_id>, default last run)
-	@$(FORGE) transcript $(run_arg)
+##@ Lab 02: Pipeline
 
-prune: venv ## Remove run worktrees and branches of rejected runs
-	@$(FORGE) prune
+ci-lint: venv ## Validate .gitlab-ci.yml with the GitLab CI lint API
+	@$(FACTORY) ci-lint
 
-##@ Lab 04: Verification gates
+trigger: venv ## Run the pickup pipeline now for one issue (ISSUE=<iid>)
+	@$(FACTORY) trigger --issue $(ISSUE)
 
-gate: venv ## (Re)gate a run (RUN=<run_id>, default last run)
-	@$(FORGE) gate $(run_arg)
+pipeline: venv ## Status of the latest pipeline ([ISSUE=<iid>])
+	@$(FACTORY) pipeline $(issue_arg)
 
-gate-all: venv ## Run and gate every replay candidate (TASK=FEAT-101 or FEAT-102-T1)
-	@$(FORGE) gate-all --task $(TASK)
+schedule: venv ## Create the pickup pipeline schedule (every 10 minutes)
+	@$(FACTORY) schedule
 
-gates: venv ## List configured gates in order
-	@$(FORGE) gates
+project-setup: venv ## Labels, protected branches (main, adlc/*), Developer factory token, variables, schedule
+	@$(FACTORY) project-setup $(if $(CI_GITLAB_URL),--ci-gitlab-url $(CI_GITLAB_URL))
 
-##@ Lab 05: Factory pipeline
+##@ Labs 03-06: one stage locally (the code CI runs; for debugging)
 
-ci: venv ## CI checks on this checkout, or on a run's branch as its PR ([RUN=<run_id>])
-	@$(FORGE) ci $(run_arg)
+stage: venv ## Run one stage (STAGE=pickup|specs|plan|review|build|test|evidence|mr ISSUE=<iid>)
+	@$(FACTORY) stage $(STAGE) $(issue_arg)
 
-pr-report: venv ## Gate report as PR comment markdown (RUN=<run_id>; RUN=ci after make ci)
-	@$(FORGE) pr-report $(run_arg)
+##@ Lab 06: Measure
 
-merge: venv ## Merge an accepted run branch into main, mark ledger merged=true (RUN=<run_id>)
-	@$(FORGE) merge $(run_arg)
+metrics: venv ## reports/metrics.md: lead times, stage pass/fail, revise loops, blocked reasons, cost
+	@$(FACTORY) metrics
 
-##@ Lab 06: Measure and improve
-
-metrics: venv ## Write reports/metrics.md from the ledger
-	@$(FORGE) metrics
-
-failures: venv ## Failure taxonomy table by gate, task, and agent (reports/failures.md)
-	@$(FORGE) failures
-
-holdout: venv ## Run held-out cases agents never see (SPEC=FEAT-102 [RUN=<run_id>])
-	@$(FORGE) holdout --spec $(SPEC) $(run_arg)
-
-rerun: venv ## Run a task again and compare with its last run (TASK=FEAT-102-T1 [AGENT=...])
-	@$(FORGE) rerun --task $(TASK) $(agent_arg)
+failures: venv ## reports/failures.md: failed stage runs and rejections to classify
+	@$(FACTORY) failures

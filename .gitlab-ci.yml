@@ -1,0 +1,16 @@
+# The factory pipeline. It starts with one job that tests the factory itself.
+# Lab 02 adds workflow rules and the pickup job; labs 03-06 add the stage jobs. The catch-up tags
+# lab-02-start ... lab-06-done hold this file as each lab ends.
+include:
+  - local: ci/templates/adlc.yml
+
+variables:
+  ADLC_IMAGE: "adlc-ci:local"   # the class sets its registry image as a CI/CD variable
+
+stages: [check]
+
+factory-check:
+  extends: .adlc
+  stage: check
+  script:
+    - python -m pytest tests/unit -q

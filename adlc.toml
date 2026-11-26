@@ -1,0 +1,71 @@
+# Factory configuration. Protected: builds may not change this file (gate policy-forbidden-paths).
+# CI/CD variables override the values marked "env:".
+
+[project]
+key = "NIM"                          # scenario prefix used in titles
+brief = "briefs/nimbus-rating.md"    # where the intake interview starts
+default_branch = "main"              # env: CI_DEFAULT_BRANCH
+
+[agent]
+# Mode is env: ADLC_AGENT = "claude" | "replay". Unset: "claude" when OPENROUTER_API_KEY is set,
+# else "replay" (plays the recorded run in recordings/<scenario>/; no key, no network).
+# Claude Code runs headless; the factory adds --model, --max-turns, --allowedTools, and the prompt.
+command = "claude -p --output-format stream-json --verbose --permission-mode acceptEdits"
+allowed_tools = [
+  "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "LS", "Task", "TodoWrite",
+  "Bash(uv run:*)", "Bash(git:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(pytest:*)",
+  "Bash(ruff:*)", "Bash(make test)", "Bash(ls:*)", "Bash(cat:*)", "Bash(mkdir:*)",
+]
+max_turns = 150                      # env: ADLC_MAX_TURNS, per agent call
+timeout_s = 3600                     # env: ADLC_TIMEOUT_S, per agent call
+
+[models]
+# OpenRouter model ids, open-weight only. env: ADLC_MODEL, ADLC_MODEL_FAST, ADLC_MODEL_ESCALATE,
+# and per stage ADLC_MODEL_SPECS, ADLC_MODEL_PLAN, ADLC_MODEL_REVIEW, ADLC_MODEL_BUILD.
+default = "z-ai/glm-5.3"                     # every Claude Code slot unless a stage overrides it
+fast = "deepseek/deepseek-v4.1-flash"        # the Haiku slot (background and small tasks)
+escalate = "moonshotai/kimi-k3.1-pro"        # build retry after blocked / failed verification
+review = "deepseek/deepseek-v4.1-flash"      # the plan reviewer: a different model from plan
+
+[review]
+max_revise_loops = 2                 # plan re-runs with the reviewer's findings before failing
+
+[gates]
+# The test job runs these in order and stops at the first failure.
+order = [
+  "policy-forbidden-paths",
+  "policy-diff-size",
+  "policy-no-skip",
+  "secrets",
+  "lint",
+  "unit",
+  "acceptance",
+  "holdout",
+]
+max_diff_lines = 400                 # per story: added + removed lines, not counting diff_exclude
+diff_exclude = ["adlc/**", "_bmad-output/**"]
+# Never changed by the factory's agents on an issue branch (compared with the default branch).
+protected = [
+  "tests/holdout/**",
+  ".gitlab-ci.yml",
+  "ci/**",
+  "factory/**",
+  "prompts/**",
+  "tests/factory/**",
+  "adlc.toml",
+  "Makefile",
+  ".claude/**",
+  ".agents/**",
+]
+# Written by the specs job, then frozen: builds may not change them.
+protected_after_specs = ["tests/acceptance/**"]
+
+[evidence]
+port = 8000
+# {subscriber} is the first subscriber linked from the index page.
+pages = ["/", "/subscribers/{subscriber}"]
+
+[replay]
+scenario = "NIM-1"
+candidate = "good"                   # env: ADLC_REPLAY_CANDIDATE (good, cand-1, ...)
+candidate_story = "1.1"              # env: ADLC_REPLAY_STORY: the story that gets the candidate

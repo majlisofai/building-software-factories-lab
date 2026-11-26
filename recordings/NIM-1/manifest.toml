@@ -1,0 +1,52 @@
+[recording]
+scenario = "NIM-1"
+provenance = "placeholder"   # "real" once recorded with claude -p via OpenRouter
+note = "Hand-made placeholder recording, written to the format of the real stages. Replace with a real run (see README, Recordings)."
+
+[stages.intake]
+provenance = "placeholder"
+agent = "bmad-agent-analyst"
+model = ""
+cost_usd = 0.0
+
+[stages.specs]
+provenance = "placeholder"
+agent = "bmad-agent-pm"
+model = ""
+cost_usd = 0.0
+
+[stages.acceptance]
+provenance = "placeholder"
+agent = "factory prompt (prompts/acceptance.md), not a BMad skill"
+model = ""
+cost_usd = 0.0
+
+[stages.architecture]
+provenance = "placeholder"
+agent = "bmad-agent-architect"
+model = ""
+cost_usd = 0.0
+
+[stages.plan]
+provenance = "placeholder"
+agent = "bmad-build-auto"
+model = ""
+cost_usd = 0.0
+
+[stages.review]
+provenance = "placeholder"
+agent = "bmad-review"
+model = ""
+cost_usd = 0.0
+
+[stages.build]
+provenance = "placeholder"
+agent = "bmad-build-auto"
+model = ""
+cost_usd = 0.0
+
+[stages.code-review]
+provenance = "placeholder"
+agent = "bmad-code-review"
+model = ""
+cost_usd = 0.0

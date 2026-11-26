@@ -1,0 +1,2 @@
+adlc-replay-status: blocked
+adlc-replay-reason: intent gap: a voice call that starts at 23:59 UTC on the last day of a month and runs past midnight — does it use the old month's allowance in full, or is it split at midnight across both months?

@@ -1,0 +1,95 @@
+adlc-replay-status: built
+diff --git a/product/alerts.py b/product/alerts.py
+new file mode 100644
+index 0000000..1166e83
+--- /dev/null
++++ b/product/alerts.py
+@@ -0,0 +1,46 @@
++"""Allowance alerts: home data reaching 80% and 100% of the monthly allowance.
++
++One ALLOWANCE_80 and one ALLOWANCE_100 per subscriber per UTC month at most, raised at the
++started_at of the charge that crosses the threshold (one charge can cross both). Unlimited data
++plans never alert. Roaming data does not use the allowance, so it never alerts.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterable
++from dataclasses import dataclass
++from datetime import datetime
++from decimal import Decimal
++
++from product.models import RatedCharge
++from product.plans import HOME_COUNTRY, PLANS
++
++THRESHOLDS = ((Decimal("0.8"), "ALLOWANCE_80"), (Decimal(1), "ALLOWANCE_100"))
++
++
++@dataclass(frozen=True)
++class Alert:
++    subscriber: str
++    kind: str
++    at: datetime
++    detail: str = ""
++
++
++def allowance_alerts(charges: Iterable[RatedCharge]) -> list[Alert]:
++    used: dict[tuple[str, str], Decimal] = {}
++    alerts = []
++    home_data = (c for c in charges if c.type == "data" and c.country == HOME_COUNTRY and c.plan in PLANS)
++    for charge in sorted(home_data, key=lambda c: c.started_at):
++        allowance = PLANS[charge.plan].allowance("data")
++        if allowance is None:
++            continue
++        month = charge.started_at.strftime("%Y-%m")
++        key = (charge.subscriber, month)
++        before = used.get(key, Decimal(0))
++        used[key] = before + Decimal(str(charge.quantity))
++        for share, kind in THRESHOLDS:
++            limit = allowance * share
++            if before < limit <= used[key]:
++                alerts.append(Alert(charge.subscriber, kind, charge.started_at,
++                                    f"{month}: {used[key]:.0f} of {allowance} MB home data"))
++    return sorted(alerts, key=lambda a: a.at)
+diff --git a/tests/unit/test_alerts.py b/tests/unit/test_alerts.py
+new file mode 100644
+index 0000000..3fc9f03
+--- /dev/null
++++ b/tests/unit/test_alerts.py
+@@ -0,0 +1,36 @@
++from datetime import datetime, timezone
++
++from product.alerts import allowance_alerts
++from product.models import RatedCharge
++
++
++def ch(event_id, mb, day=2, hour=10, plan="S", country="NL", sub="sub_aaaa000001", month=3):
++    at = datetime(2026, month, day, hour, tzinfo=timezone.utc)
++    return RatedCharge(event_id, sub, plan, "data", at, country, mb, 0)
++
++
++def kinds(alerts):
++    return [(a.subscriber, a.kind, a.at.day) for a in alerts]
++
++
++def test_80_then_100():
++    alerts = allowance_alerts([ch("a", 1700.0, day=2), ch("b", 400.0, day=3)])
++    assert kinds(alerts) == [("sub_aaaa000001", "ALLOWANCE_80", 2), ("sub_aaaa000001", "ALLOWANCE_100", 3)]
++
++
++def test_both_in_one_event():
++    assert [a.kind for a in allowance_alerts([ch("a", 3000.0)])] == ["ALLOWANCE_80", "ALLOWANCE_100"]
++
++
++def test_once_per_month():
++    alerts = allowance_alerts([ch("a", 3000.0, day=2), ch("b", 10.0, day=3), ch("c", 3000.0, day=2, month=4)])
++    assert [a.kind for a in alerts] == ["ALLOWANCE_80", "ALLOWANCE_100"] * 2
++
++
++def test_unl_and_roaming_never_alert():
++    assert allowance_alerts([ch("a", 900_000.0, plan="UNL"), ch("b", 5000.0, country="DE")]) == []
++
++
++def test_sorted_by_time_across_subscribers():
++    alerts = allowance_alerts([ch("a", 3000.0, hour=12), ch("b", 3000.0, hour=9, sub="sub_bbbb000002")])
++    assert [a.subscriber for a in alerts] == ["sub_bbbb000002"] * 2 + ["sub_aaaa000001"] * 2

@@ -1,0 +1,23 @@
+# Epic 2's planned stories, in build order. Story ids are <epic>.<entry>: 2.1, 2.2.
+
+[[entry]]
+id = 1
+type = "story"
+title = "Cap roaming data at 500 cents a day"
+description = "Charges roaming data (country other than NL) at 25 cents per MB, never out of the bundle allowance, as a post-pass over epic 1's rated charges, and caps the roaming data charges at exactly 500 cents per subscriber token per UTC day: the session that crosses the cap pays only what is left, later roaming data that day is 0 cents, nothing is refunded later; one ROAMING_CAP alert is recorded per subscriber per UTC day when the cap is reached."
+verify = "Run python -m pytest tests/acceptance/test_story_2_1.py against the seed-42 feed: sub_bf40ef3935 (L plan, France) charges exactly 500 cents of roaming data on 2026-03-02 (499.8 MB over 9 sessions, uncapped 12,495 cents) and again on 2026-03-04 (873.7 MB over 9 sessions), each day with one ROAMING_CAP alert at the crossing session's time, every session after the crossing at 0 cents, and its 30 GB home allowance untouched; sub_eb75b27455 (M plan) reaches the cap on each of its three days in ES and its home data stays free."
+covers = ["R8", "R9", "R10"]
+after = ["epic-rate-usage"]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Produce the monthly masked bill"
+description = "Produces one bill per subscriber per UTC calendar month present in the data (YYYY-MM), from 2.1's capped charges and epic 1's voice and SMS charges: one line per type (data, voice, SMS) with the charged cents, the roaming part separately, and the total in cents; in-bundle usage is not charged and gets no line. Every bill carries the masked subscriber token (sub_ prefix and last 4 characters kept, the rest starred), and the bill export never contains a raw token."
+verify = "Run python -m pytest tests/acceptance/test_story_2_2.py against the seed-42 feed: for 2026-03 every one of the 500 subscribers has one bill; sub_eb75b27455's bill shows a single data line of 1,500 cents with roaming part 1,500 and total 1,500 (three capped roaming days at 500 cents, all home usage in-bundle); sub_95e5d7b875's bill shows its data and voice charges with no in-bundle line; the export masks every token (sub_eb75b27455 appears only as sub_******7455) and searching it for any raw token finds none."
+covers = ["R11", "R12"]
+after = [1]
+hitl = false
+risk = "medium"

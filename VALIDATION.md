@@ -1,105 +1,71 @@
 # Validation
 
-Run on 2026-11-26 from a fresh `git clone` of this repository (macOS 26 arm64, Python 3.11.18,
-git 2.50.1, GNU Make 3.81). No Docker, no network after `make setup`, no API key.
+Run on 2026-11-26 (macOS 26 arm64, Python 3.11, git 2.50, GNU Make 3.81, Docker Desktop engine
+29.9.3 with an 8.3 GB / 10 CPU VM, Claude Code 2.1.311 on the host).
 
-## Environment
+**Recording provenance.** The replay recording `recordings/NIM-1/` is a **hand-made placeholder**
+for every stage (`provenance = "placeholder"` in its manifest). Real agent output exists for intake
+and specs only, in `recordings/NIM-1-real/` (not used by replay). See "Real agent runs" below.
 
-| Command | Result |
-|---------|--------|
-| `make` | Lists 32 targets grouped by Environment and Lab 01 to Lab 06 |
-| `make setup` | `.venv` created, pinned requirements installed (pytest 8.3.4, ruff 0.8.4, coverage 7.6.10) |
-| `make test` | `38 passed in 7.07s` (re-run after the replay-base and `make ci RUN=` changes) |
-| `make smoke` | `Passed: 10   Failed: 0`, "Host is ready." |
-| `make up` | Generated 15061 events (14912 base) for 500 subscribers over 3 days; anomalies duplicate_event_id=149, negative_quantity=75, unknown_plan=75, out_of_order_started_at=75 (2.5% of base events); all environment checks OK; paths printed |
-| `make down` | "Nothing to stop: this lab runs no services." |
-| `make status`, `make urls` | Branch, agent, data, runs, spec status; report, ledger, metrics, transcript paths |
-| `make clean` | Removed `.forge/`, `reports/`, `data/usage/`; run worktrees pruned |
-
-`make smoke` runs `scripts/smoke-host.sh`, which reads `smoke-checks.txt` in the same format as
-`scripts/smoke-test.sh`. `smoke-test.sh` needs a Docker Compose stack, and this course has none.
-
-## Lab 01: Factory floor
-
-`make demo` (replay candidates `good`, `cand-1` … `cand-4`): **FEAT-101: 1 accepted, 4 rejected.**
-Each run has a gate report under `reports/` and a ledger record.
-
-`make report` printed the last run's gate table and evidence; `make ledger` listed 5 runs.
-
-## Lab 02: Spec and context
+## Unit tests (no network, no agent)
 
 | Command | Result |
-|---------|--------|
-| `make spec-lint SPEC=FEAT-101` | `FEAT-101: OK` |
-| `make spec-lint SPEC=FEAT-102` | Fails as shipped: unresolved TODOs, criteria 2–5 not Given/When/Then, empty constraints and out of scope |
-| `make acceptance SPEC=FEAT-101` | Fails on main (feature not built): collection error, `rating.alerts` missing |
-| `make acceptance SPEC=FEAT-102` | Fails on main: 2 collection errors, `rating.roaming` and `rating.summary` missing |
-| `make plan SPEC=FEAT-102` | Wrote `tasks/FEAT-102-T1.md` and `tasks/FEAT-102-T2.md` |
-| `make context-check` | `AGENTS.md: OK` |
+|---|---|
+| `make test` | 44 passed: product skeleton and generator (`tests/unit`), factory with the fake GitLab API (`tests/factory`: lint, REST client, project setup, agent runtime with a stand-in `claude`, metrics, the whole replay pipeline, revise-loop failure, blocked intent at pickup, candidates) |
+| `ruff check factory product generator tests` | clean |
 
-## Lab 03: Agent workers
+Replay build candidates for story 1.1 (outcomes checked by hashed expectations in
+`tests/factory/test_candidates.py`): 8 candidates, 1 passes every gate, 6 fail a gate in the test job,
+1 ends `blocked` in the build job.
 
-| Command | Result |
-|---------|--------|
-| `make run TASK=FEAT-102-T1 AGENT=replay:good` | Accepted; worktree, transcript, 7 gates passed, report written |
-| `make run-parallel TASKS="FEAT-102-T1 FEAT-102-T2"` | Both accepted; T2 gated on `test_feat_102_t2.py` |
-| `make worktrees` | Listed run worktrees with branch, agent, verdict |
-| `make transcript` | Printed the last run's transcript |
-| `make prune` | Removed 13 worktrees and 7 branches; kept accepted, unmerged branches |
+## Offline (fake GitLab, `ADLC_OFFLINE=1`, replay)
 
-Real-agent path (`AGENT="<command>"`): covered by unit tests with a stand-in command. The
-prompt arrives as the final argument and contains the task, spec, and `AGENTS.md` pointer;
-reported turns above `max_turns` and a `timeout_s` overrun both give verdict `budget`.
+In a scratch clone: `intake --recorded`, `intent-lint`, `ticket`, `tickets`, `pickup`, then
+`stage specs`, `plan`, `review`, `build`, `test` for issue #1: all passed; 5 stories built, 8 gates
+passed (unit 30, acceptance 10, holdout 7 at that time). Evidence and mr are covered by the unit
+test with a stand-in for Playwright, and ran for real on GitLab (below).
 
-## Lab 04: Verification gates
-
-| Command | Result |
-|---------|--------|
-| `make gates` | 7 gates in order; `coverage` available, not enabled |
-| `make gate` | Re-gated the last run: accepted |
-| `make gate-all TASK=FEAT-102-T1` | FEAT-102-T1 gate-all: 2 accepted, 2 rejected (skeleton acceptance tests) |
-
-## Lab 05: Factory pipeline
-
-| Command | Result |
-|---------|--------|
-| `make ci` (main, before merge) | spec-lint pass, tests pass, acceptance regression skip (no done specs), gates skip (no commits ahead): ACCEPTED |
-| `make pr-report RUN=ci` | PR comment markdown with the step table |
-| `make merge RUN=<accepted FEAT-101 run>` | Merged, ledger `merged=true`, FEAT-101 status set to `done` |
-| `make ci` (main, after merge) | acceptance regression pass (1 done spec): ACCEPTED |
-
-`make ci RUN=<run_id>` (no checkout; learner stays on `main`): an accepted FEAT-102-T1 run
-passed spec-lint, tests (`tests/unit, tests/factory` in the run's worktree), and all 7 gates:
-ACCEPTED. A rejected run gave CI REJECTED with the same failing gate as `make gate`.
-
-## After merge: replays still run (scratch clone)
-
-Each replay patch records the commit it was made against (`forge-replay-base:` in its header).
-When a patch no longer applies to `main`, the worker recreates the run's worktree from that
-commit, logs it in the transcript, and stores it as `base` in the ledger. Acceptance and
-holdout tests still come from the protected copies on `main`.
+## Local GitLab (GitLab CE 19.6.2-ce.0, runner v19.6.1, docker executor, image adlc-ci:local)
 
 | Step | Result |
-|------|--------|
-| `make merge` FEAT-101 good, then `make demo` | FEAT-101: 1 accepted, 4 rejected |
-| `make merge` FEAT-102-T1 good, then `make gate-all TASK=FEAT-102-T1` | FEAT-102-T1 gate-all: 2 accepted, 2 rejected; ledger `base` = `c0a20da06c` (recorded base) |
-| `make holdout SPEC=FEAT-102 RUN=<run>` for every FEAT-102-T1 run | Escaped defect detected for 1 candidate |
-| `make test` on that merged `main` | `44 passed` (no skips) |
+|---|---|
+| `ci/build-image.sh` | built (Python 3.12, Node 22, uv 0.13.10, Claude Code 2.1.332, Playwright 1.65.2 + Chromium); needed `libatomic1` for Playwright's driver |
+| `local-gitlab/up.sh` | ready after ~2.5 min; GitLab at ~2.5 GB RAM idle |
+| first boot | the default root password was rejected by GitLab (common words), so no root user existed; fixed the default in `compose.yml`, root seeded with `gitlab-rake db:seed_fu` |
+| `token.sh`, `register-runner.sh`, `project.sh` | token, instance runner (network `local-gitlab_default`), project `root/nimbus-factory` with the lab-06-done pipeline |
+| `python -m factory project-setup --ci-gitlab-url http://gitlab:8929` | 6 labels; `main` push/merge Maintainers, `adlc/*` push/merge Developers, no force push; Developer project access token `adlc-factory` as `ADLC_GITLAB_TOKEN` (masked, protected); `OPENROUTER_API_KEY` masked, protected; schedule |
+| `ci-lint` | valid |
+| `ticket` + `trigger ISSUE=…` (replay) | pickup → branch pipeline: specs, plan, review, build, test, evidence, mr all **success**; issue comments for every stage; labels ready → in-progress → in-review |
+| MR | description with artefact links, test summary, gate table, screenshots (uploads API); code review as MR comment; `mr-check` pipeline on the MR head: MR test report 57 tests, 57 passed |
+| merge by the factory token (Developer) | refused by GitLab (HTTP 401) |
+| merge by a person (root) | merged; `close-out` on main labelled the issue `adlc::done` and closed it |
+| close MR with a comment, then pickup | issue labelled `adlc::rejected`, the comment recorded as the reason |
+| replay after a merged run | builds already on main count as applied; pipeline success |
+| real stage on a protected `adlc/*` branch (`ADLC_AGENT_REVIEW=claude`) | the review job saw the protected key and ran `bmad-review` on `deepseek/deepseek-v4.1-flash` (431 s): verdict `revise`, 10 findings tied to R ids; the re-plan then failed because the placeholder recording has no BMad ticket tree (expected for a placeholder) |
 
-## Lab 06: Measure and improve
+Bugs found and fixed during this validation: a regex lost in an edit (specs job crashed), checkout
+over downloaded artifacts, skipped MR pipelines hiding the test report, `--allowedTools` swallowing
+the prompt, uv creating `uv.lock`/`.venv` in the repo.
 
-| Command | Result |
-|---------|--------|
-| `make metrics` | `reports/metrics.md`: runs, acceptance rate, first-pass gate rate, median run and lead time, cost per accepted change, gate failures, per agent |
-| `make failures` | `reports/failures.md`: one row per failed run with an empty Class column, grouped by gate, task, agent |
-| `make holdout SPEC=FEAT-102` | Fails on main (feature not built) |
-| `make holdout SPEC=FEAT-102 RUN=<run>` for every FEAT-102-T1 run | Escaped defect detected for 1 candidate (`ESCAPED DEFECT`); the others pass 6/6 |
-| `make rerun TASK=FEAT-102-T1 AGENT=replay:good` | Accepted, compared with the previous run of the task |
+## Real agent runs (OpenRouter, open-weight models)
 
-## Completed FEAT-102 (scratch copy, not committed)
+| Stage | Model | Result |
+|---|---|---|
+| intake (Mary, `claude -p --resume`, 9 questions) | `z-ai/glm-5.3` | `intent.md` written; intent-lint found 2 problems, fixed by the requester |
+| specs (John then Sofia, headless) | `z-ai/glm-5.3` | `specs.md`: 15 requirements, 6 stories, 5 evidence scenarios, specs lint clean on its own text; one evidence path carries a mistyped subscriber token (real output, kept) |
+| specs: acceptance tests (factory prompt) | `z-ai/glm-5.3` | still running when the run stopped; not recorded |
+| plan, review (local), build, code review | — | not run |
+| review on GitLab (see above) | `deepseek/deepseek-v4.1-flash` | ran, verdict revise |
 
-With the FEAT-102 criteria and acceptance tests completed in a scratch clone:
-`make spec-lint SPEC=FEAT-102` OK; `make gate-all TASK=FEAT-102` gave 2 accepted and
-3 rejected (FEAT-102-T1 and FEAT-102-T2 together); after `make merge` of both good runs the
-spec became `done`, and `make ci` on main passed with
-2 done specs.
+Spend on the OpenRouter key: **$2.48** at the last check (cap $20). Claude Code's own cost report is
+not used (it prices these models as Claude).
+
+## Not validated
+
+- A real run of plan, review with a revise round, build, and code review, and therefore real build
+  recordings and a recorded revise loop (replay supports `review/review-<n>.md` and
+  `review/plans-<n>/`, but the placeholder recording approves on the first round).
+- The interactive intake (`make intake` with a key) in a terminal: the real interview was driven
+  turn by turn with `claude -p --resume`.
+- The schedule firing on its own (pipelines were started with `make trigger`).
+- `make bmad-install` from scratch on another machine (ran once here, at commit e435a22).

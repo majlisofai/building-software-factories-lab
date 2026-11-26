@@ -1,12 +1,12 @@
 [project]
 name = "nimbus-rating-factory"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.11"
 
 [tool.ruff]
-line-length = 110
+line-length = 120
 target-version = "py311"
-extend-exclude = [".forge", ".venv"]
+extend-exclude = [".venv", "_bmad", ".claude", ".agents", "recordings", "_bmad-output", ".adlc"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
@@ -15,3 +15,7 @@ ignore = ["UP017"]  # keep timezone.utc: explicit for readers
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests/unit", "tests/factory"]
+
+[tool.uv]
+# BMad skills run their scripts with `uv run`; do not let uv manage this repo as a project.
+managed = false

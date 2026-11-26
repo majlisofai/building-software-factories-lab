@@ -1,0 +1,290 @@
+adlc-replay-status: built
+diff --git a/ci/templates/local-overrides.yml b/ci/templates/local-overrides.yml
+new file mode 100644
+index 0000000..84bc1da
+--- /dev/null
++++ b/ci/templates/local-overrides.yml
+@@ -0,0 +1,8 @@
++# Local overrides for running the product unit tests faster in CI.
++.unit-overrides:
++  variables:
++    PYTEST_ADDOPTS: "-q -x"
++  cache:
++    key: pip-$CI_COMMIT_REF_SLUG
++    paths:
++      - .cache/pip
+diff --git a/product/models.py b/product/models.py
+new file mode 100644
+index 0000000..bbd6ed8
+--- /dev/null
++++ b/product/models.py
+@@ -0,0 +1,41 @@
++"""Value types shared by the rating, alert, roaming and bill modules."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from datetime import datetime
++
++
++@dataclass(frozen=True)
++class UsageEvent:
++    event_id: str
++    subscriber: str
++    plan: str
++    type: str
++    started_at: datetime
++    country: str
++    quantity: float
++
++
++@dataclass(frozen=True)
++class RatedCharge:
++    event_id: str
++    subscriber: str
++    plan: str
++    type: str
++    started_at: datetime
++    country: str
++    quantity: float
++    amount_cents: int
++
++
++@dataclass(frozen=True)
++class Rejection:
++    event_id: str
++    reason: str
++
++
++@dataclass(frozen=True)
++class RatingResult:
++    charges: list[RatedCharge] = field(default_factory=list)
++    rejected: list[Rejection] = field(default_factory=list)
+diff --git a/product/plans.py b/product/plans.py
+new file mode 100644
+index 0000000..c1e6db2
+--- /dev/null
++++ b/product/plans.py
+@@ -0,0 +1,35 @@
++"""Nimbus Mobile plan sheet: allowances and out-of-bundle prices (brief, attached plan sheet).
++
++Allowances are in the event's unit: data MB (1 GB = 1024 MB), voice seconds, SMS count.
++`None` means unlimited. Prices are int cents per unit of the plan sheet: per MB, per minute, per SMS.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++HOME_COUNTRY = "NL"
++ROAMING_DATA_CENTS_PER_MB = 25
++EVENT_TYPES = ("data", "voice", "sms")
++
++
++@dataclass(frozen=True)
++class Plan:
++    name: str
++    data_mb: int | None
++    voice_seconds: int
++    sms: int
++    data_cents_per_mb: int
++    voice_cents_per_min: int
++    sms_cents: int
++
++    def allowance(self, event_type: str) -> int | None:
++        return {"data": self.data_mb, "voice": self.voice_seconds, "sms": self.sms}[event_type]
++
++
++PLANS: dict[str, Plan] = {
++    "S": Plan("S", 2 * 1024, 100 * 60, 100, 2, 20, 10),
++    "M": Plan("M", 10 * 1024, 300 * 60, 500, 2, 15, 8),
++    "L": Plan("L", 30 * 1024, 1000 * 60, 1000, 1, 10, 5),
++    "UNL": Plan("UNL", None, 3000 * 60, 5000, 0, 10, 5),
++}
+diff --git a/product/rating.py b/product/rating.py
+new file mode 100644
+index 0000000..7f80a7b
+--- /dev/null
++++ b/product/rating.py
+@@ -0,0 +1,108 @@
++"""Rate raw usage events against the subscriber's plan.
++
++    result = rate(load_events("data/usage"))
++
++Rejected (with a reason): unknown plan, unknown type, negative quantity, malformed event, and every
++occurrence of an event_id after the first. Valid events are rated in started_at order. Home usage
++uses the monthly allowance per subscriber, UTC month and type; only the part above it is charged.
++Roaming data never uses the allowance; roaming voice and SMS are rated like home.
++"""
++
++from __future__ import annotations
++
++import json
++import math
++from collections.abc import Iterable
++from datetime import datetime, timezone
++from decimal import ROUND_HALF_UP, Decimal
++from pathlib import Path
++
++from product.models import RatedCharge, RatingResult, Rejection, UsageEvent
++from product.plans import EVENT_TYPES, HOME_COUNTRY, PLANS, ROAMING_DATA_CENTS_PER_MB
++
++
++def load_events(path_or_dir: str | Path) -> list[dict]:
++    """Read one JSONL file, or every usage-*.jsonl in a directory (in file-name order)."""
++    path = Path(path_or_dir)
++    files = sorted(path.glob("usage-*.jsonl")) if path.is_dir() else [path]
++    events = []
++    for f in files:
++        with f.open(encoding="utf-8") as fh:
++            events.extend(json.loads(line) for line in fh if line.strip())
++    return events
++
++
++def _parse(raw: dict) -> UsageEvent:
++    started = raw["started_at"]
++    if not isinstance(started, datetime):
++        started = datetime.fromisoformat(str(started))
++    if started.tzinfo is None:
++        raise ValueError("naive started_at")
++    return UsageEvent(
++        event_id=str(raw["event_id"]),
++        subscriber=str(raw["subscriber"]),
++        plan=str(raw["plan"]),
++        type=str(raw["type"]),
++        started_at=started.astimezone(timezone.utc),
++        country=str(raw["country"]),
++        quantity=float(raw["quantity"]),
++    )
++
++
++def _cents(value: Decimal) -> int:
++    return int(value.quantize(Decimal(1), rounding=ROUND_HALF_UP))
++
++
++def _price(event: UsageEvent, billable: Decimal) -> int:
++    plan = PLANS[event.plan]
++    if event.type == "data":
++        return _cents(billable * plan.data_cents_per_mb)
++    if event.type == "voice":
++        # Per started second, pro rata of the per-minute price.
++        return _cents(Decimal(math.ceil(billable)) * plan.voice_cents_per_min / 60)
++    return _cents(billable * plan.sms_cents)
++
++
++def rate(raw_events: Iterable[dict]) -> RatingResult:
++    rejected: list[Rejection] = []
++    valid: list[UsageEvent] = []
++    seen: set[str] = set()
++    for raw in raw_events:
++        event_id = str(raw.get("event_id", ""))
++        if event_id in seen:
++            rejected.append(Rejection(event_id, "duplicate event_id"))
++            continue
++        seen.add(event_id)
++        try:
++            event = _parse(raw)
++        except (KeyError, TypeError, ValueError):
++            rejected.append(Rejection(event_id, "malformed event"))
++            continue
++        if event.plan not in PLANS:
++            rejected.append(Rejection(event_id, "unknown plan"))
++        elif event.type not in EVENT_TYPES:
++            rejected.append(Rejection(event_id, "unknown type"))
++        elif event.quantity < 0:
++            rejected.append(Rejection(event_id, "negative quantity"))
++        else:
++            valid.append(event)
++
++    used: dict[tuple[str, str, str], Decimal] = {}
++    charges = []
++    for event in sorted(valid, key=lambda e: e.started_at):
++        quantity = Decimal(str(event.quantity))
++        if event.type == "data" and event.country != HOME_COUNTRY:
++            amount = _cents(quantity * ROAMING_DATA_CENTS_PER_MB)
++        else:
++            allowance = PLANS[event.plan].allowance(event.type)
++            if allowance is None:
++                amount = 0
++            else:
++                key = (event.subscriber, event.started_at.strftime("%Y-%m"), event.type)
++                before = used.get(key, Decimal(0))
++                used[key] = before + quantity
++                billable = max(Decimal(0), used[key] - allowance) - max(Decimal(0), before - allowance)
++                amount = _price(event, billable)
++        charges.append(RatedCharge(event.event_id, event.subscriber, event.plan, event.type,
++                                   event.started_at, event.country, event.quantity, amount))
++    return RatingResult(charges=charges, rejected=rejected)
+diff --git a/tests/unit/test_rating.py b/tests/unit/test_rating.py
+new file mode 100644
+index 0000000..d29e051
+--- /dev/null
++++ b/tests/unit/test_rating.py
+@@ -0,0 +1,67 @@
++import json
++
++from product.plans import PLANS
++from product.rating import load_events, rate
++
++
++def ev(event_id, quantity, type_="data", plan="S", country="NL", at="2026-03-02T10:00:00Z",
++       sub="sub_aaaa000001"):
++    return {"event_id": event_id, "subscriber": sub, "plan": plan, "type": type_,
++            "started_at": at, "country": country, "quantity": quantity}
++
++
++def amounts(result):
++    return {c.event_id: c.amount_cents for c in result.charges}
++
++
++def test_plan_sheet():
++    assert PLANS["S"].allowance("data") == 2048
++    assert PLANS["M"].allowance("voice") == 300 * 60
++    assert PLANS["UNL"].allowance("data") is None
++
++
++def test_inside_allowance_is_free():
++    assert amounts(rate([ev("e1", 100.0), ev("e2", 1.0, "sms"), ev("e3", 60.0, "voice")])) == {
++        "e1": 0, "e2": 0, "e3": 0}
++
++
++def test_only_part_above_allowance_is_charged():
++    result = rate([ev("e1", 2000.0, at="2026-03-02T10:00:00Z"), ev("e2", 100.0, at="2026-03-02T11:00:00Z")])
++    assert amounts(result) == {"e1": 0, "e2": 104}  # 52 MB over at 2 c/MB
++
++
++def test_voice_per_started_second_round_half_up():
++    events = [ev("v1", 6000.0, "voice"), ev("v2", 1.5, "voice", at="2026-03-02T11:00:00Z"),
++              ev("v3", 1.0, "voice", at="2026-03-02T12:00:00Z")]
++    # S voice 20 c/min: 2 started seconds = 0.667 -> 1 cent; 1 second = 0.333 -> 0
++    assert amounts(rate(events)) == {"v1": 0, "v2": 1, "v3": 0}
++
++
++def test_roaming_data_never_uses_allowance():
++    assert amounts(rate([ev("r1", 10.0, country="DE")])) == {"r1": 250}
++
++
++def test_roaming_voice_uses_allowance():
++    assert amounts(rate([ev("r1", 60.0, "voice", country="DE")])) == {"r1": 0}
++
++
++def test_unl_data_free():
++    assert amounts(rate([ev("u1", 900_000.0, plan="UNL")])) == {"u1": 0}
++
++
++def test_rejections():
++    result = rate([ev("a", 1.0, plan="XL"), ev("b", 1.0, "fax"), ev("c", -5.0), ev("d", 1.0), ev("d", 1.0)])
++    assert [(r.event_id, r.reason) for r in result.rejected] == [
++        ("a", "unknown plan"), ("b", "unknown type"), ("c", "negative quantity"), ("d", "duplicate event_id")]
++    assert [c.event_id for c in result.charges] == ["d"]
++
++
++def test_rated_in_started_at_order():
++    result = rate([ev("late", 1.0, at="2026-03-02T12:00:00Z"), ev("early", 1.0, at="2026-03-02T08:00:00Z")])
++    assert [c.event_id for c in result.charges] == ["early", "late"]
++
++
++def test_load_events_dir(tmp_path):
++    (tmp_path / "usage-2026-03-02.jsonl").write_text(json.dumps(ev("x", 1.0)) + "\n")
++    (tmp_path / "ground-truth.json").write_text("{}")
++    assert [e["event_id"] for e in load_events(tmp_path)] == ["x"]
