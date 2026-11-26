@@ -234,3 +234,30 @@ def test_a_retried_stage_puts_a_blocked_issue_back_in_progress(factory):
     stages.run(job, "specs")
     labels = factory.store.issue(issue["iid"])["labels"]
     assert LABEL("in-progress") in labels and LABEL("blocked") not in labels
+
+
+def test_a_retried_plan_job_keeps_finished_work(factory, monkeypatch):
+    """Real mode, with the agent stubbed: architecture and the first plan survive a failed run."""
+    import shutil
+
+    issue = factory.ticket()
+    started = stages.pickup(factory.cfg, factory.gl, None, start_pipeline=False)
+    stages.specs(factory.job(issue["iid"], started["branch"]))
+    job = factory.job(issue["iid"], started["branch"], factory.with_env(ADLC_AGENT="claude"))
+    rec = factory.root / "recordings/NIM-1/plan"
+    shutil.copyfile(rec / "architecture.md", factory.root / f"adlc/{issue['iid']}/architecture.md")
+    items = stages.specs_stories(job)
+    calls = []
+    monkeypatch.setattr(stages, "_bmad_plan_ready", lambda j, story: story == items[0].id)
+    monkeypatch.setattr(stages, "call_agent", lambda j, stage, prompt, name=None, **kw: calls.append(name or prompt))
+
+    def export(j, its):
+        for s in its:
+            dest = j.art(f"plans/{s.id}.md")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(rec / f"plans/{s.id}.md", dest)
+
+    monkeypatch.setattr(stages, "_export_plans", export)
+    stages.plan(job)
+    assert calls == [f"plan-{s.id}" for s in items[1:]]
+    assert ledger.read(factory.root, issue["iid"])[-1]["kept"] == ["architecture", items[0].id]

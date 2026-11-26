@@ -394,9 +394,19 @@ def _plan_index(job: Job, items: list[lint.Story]) -> None:
         "| Story | Title | Status | Plan |\n|---|---|---|---|\n" + "\n".join(rows) + "\n", encoding="utf-8")
 
 
+def _bmad_plan_ready(job: Job, story: str) -> bool:
+    """The story's BMad plan already exists and is ready-for-dev (an earlier run of this job wrote it)."""
+    try:
+        path = bmad_plan(job, story)
+    except StageFailed:
+        return False
+    return path.exists() and not lint.plan(path.read_text(encoding="utf-8"), story)
+
+
 def plan(job: Job) -> None:
     started = time.monotonic()
     items = specs_stories(job)
+    kept: list[str] = []
     try:
         if job.replay:
             write_prompt_preview(job, "architecture")
@@ -406,8 +416,17 @@ def plan(job: Job) -> None:
             for s in items:
                 replay.copy(job.cfg, f"plan/plans/{s.id}.md", job.art(f"plans/{s.id}.md"))
         else:
-            call_agent(job, "plan", "architecture")
+            # A retried job (after a timeout, a provider error, a spent budget) keeps what the failed
+            # run already finished on the branch instead of paying for it again.
+            arch = job.art("architecture.md")
+            if arch.exists() and not lint.architecture(arch.read_text(encoding="utf-8")):
+                kept.append("architecture")
+            else:
+                call_agent(job, "plan", "architecture")
             for s in items:
+                if _bmad_plan_ready(job, s.id):
+                    kept.append(s.id)
+                    continue
                 call_agent(job, "plan", "plan", f"plan-{s.id}", story=s.id, test=s.test)
             _export_plans(job, items)
     except (StageFailed, FileNotFoundError) as exc:
@@ -420,10 +439,11 @@ def plan(job: Job) -> None:
     _plan_index(job, items)
     if problems:
         fail(job, "plan", "; ".join(problems[:5]), started, problems=problems)
-    record(job, "plan", "pass", started, stories=[s.id for s in items])
+    record(job, "plan", "pass", started, stories=[s.id for s in items], kept=kept)
     save(job, f"adlc(plan): #{job.iid} architecture.md and {len(items)} plans")
     comment(job, "plan", "✅", f"{job.link('architecture.md')} and {job.link('plan.md')}: "
-            f"{len(items)} plans ready-for-dev.")
+            f"{len(items)} plans ready-for-dev."
+            + (f" Kept from the earlier failed run: {', '.join(kept)}." if kept else ""))
 
 
 def _replan(job: Job, items: list[lint.Story], loop: int, findings: list[str]) -> None:
@@ -534,8 +554,14 @@ def build(job: Job) -> None:
     items = specs_stories(job)
     hidden = _hide_holdout(job.root)
     built = []
+    # stories an earlier, failed run of this job built and recorded: a retry keeps them
+    done_before = set() if job.replay else {r["story"] for r in ledger.read(job.root, job.iid)
+                                             if r["stage"] == "build" and r["verdict"] == "built"}
     try:
         for s in items:
+            if s.id in done_before:
+                built.append(s.id)
+                continue
             base = repo.head(job.root)
             if job.replay:
                 cand = job.cfg.candidate if s.id == job.cfg.candidate_story else "good"
@@ -718,7 +744,10 @@ def mr_description(job: Job, shots: list[tuple[dict, str]]) -> str:
         for r in records)
     review_rec = ledger.last(records, "review", "pass")
     if job.replay:
-        mode = f"replay of recording {job.cfg.scenario} ({replay.manifest(job.cfg)['recording']['provenance']})"
+        rec = replay.manifest(job.cfg)["recording"]
+        mode = (f"replay of the {rec.get('provenance', 'unknown')} run recorded as {job.cfg.scenario}"
+                + (f" on {rec['recorded']}" if rec.get("recorded") else "")
+                + (f" with {', '.join(rec['models'])}" if rec.get("models") else ""))
     else:
         mode = "claude -p on OpenRouter: " + ", ".join(sorted({m for r in records for m in r.get("models", [])}))
     parts = [
