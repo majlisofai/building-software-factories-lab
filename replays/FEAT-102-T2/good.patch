@@ -1,0 +1,62 @@
+Recorded agent run for FEAT-102-T2 (replay agent). forge-replay: turns=7 cost_usd=0.29
+forge-replay-base: c0a20da06cf474a4aa84219f48c65806f5cdad4c
+
+diff --git a/rating/summary.py b/rating/summary.py
+new file mode 100644
+index 0000000..c877010
+--- /dev/null
++++ b/rating/summary.py
+@@ -0,0 +1,19 @@
++"""Bill checks: roaming data totals per subscriber per UTC day."""
++
++from __future__ import annotations
++
++from collections import defaultdict
++from datetime import date, timezone
++
++from rating.models import RatedCharge
++
++
++def roaming_totals_by_day(charges: list[RatedCharge]) -> dict[tuple[str, date], int]:
++    """Sum roaming data amount_cents per (subscriber, UTC day)."""
++    totals: dict[tuple[str, date], int] = defaultdict(int)
++    for charge in charges:
++        if charge.roaming and charge.type == "data":
++            totals[(charge.subscriber, charge.started_at.astimezone(timezone.utc).date())] += (
++                charge.amount_cents
++            )
++    return dict(totals)
+diff --git a/tests/unit/test_summary.py b/tests/unit/test_summary.py
+new file mode 100644
+index 0000000..7f9e019
+--- /dev/null
++++ b/tests/unit/test_summary.py
+@@ -0,0 +1,28 @@
++from datetime import date, datetime, timezone
++
++from rating.models import RatedCharge
++from rating.summary import roaming_totals_by_day
++
++
++def charge(n, cents, hour, day=3, country="DE", type_="data", sub="sub_00000000aa"):
++    at = datetime(2026, 3, day, hour, 0, tzinfo=timezone.utc)
++    return RatedCharge(f"c{n}", sub, type_, at, country, 1.0, cents)
++
++
++def test_totals_per_subscriber_and_utc_day():
++    totals = roaming_totals_by_day([
++        charge(1, 100, 9), charge(2, 250, 23), charge(3, 70, 0, day=4),
++        charge(4, 40, 9, sub="sub_00000000bb"),
++    ])
++    assert totals == {
++        ("sub_00000000aa", date(2026, 3, 3)): 350,
++        ("sub_00000000aa", date(2026, 3, 4)): 70,
++        ("sub_00000000bb", date(2026, 3, 3)): 40,
++    }
++
++
++def test_home_voice_and_sms_excluded():
++    assert roaming_totals_by_day([
++        charge(1, 900, 9, country="NL"), charge(2, 300, 10, type_="voice"),
++        charge(3, 10, 11, type_="sms"),
++    ]) == {}

@@ -109,11 +109,11 @@ def cmd_spec_lint(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def cmd_acceptance(cfg: Config, args: argparse.Namespace) -> int:
-    test = cfg.root / "tests" / "acceptance" / specs.acceptance_test_name(args.spec)
-    if not test.exists():
-        print(f"{_rel(cfg, test)} not found")
+    files = specs.acceptance_tests(cfg.root, args.spec)
+    if not files:
+        print(f"no tests/acceptance/{specs.acceptance_test_name(args.spec)} found")
         return 1
-    return subprocess.call([sys.executable, "-m", "pytest", str(test), "-q", "-p",
+    return subprocess.call([sys.executable, "-m", "pytest", *map(str, files), "-q", "-p",
                             "no:cacheprovider"], cwd=cfg.root)
 
 
@@ -232,10 +232,10 @@ def cmd_gates(cfg: Config, args: argparse.Namespace) -> int:
 # --- Lab 05 ------------------------------------------------------------------------------
 
 
-def _ci_base(cfg: Config) -> str | None:
+def _ci_base(cfg: Config, head: str) -> str | None:
     for ref in (cfg.base_branch, f"origin/{cfg.base_branch}"):
         if git.ref_exists(cfg.root, ref):
-            return git.git(cfg.root, "merge-base", ref, "HEAD").strip()
+            return git.git(cfg.root, "merge-base", ref, head).strip()
     return None
 
 
@@ -250,52 +250,70 @@ def _ci_spec(cfg: Config, branch: str, changed: list[tuple[str, str]]) -> str | 
 
 
 def cmd_ci(cfg: Config, args: argparse.Namespace) -> int:
+    """CI checks on the current checkout, or on a run's branch (--run) as its PR would see them.
+
+    Code under test (specs, tests, gates) comes from `workdir`; acceptance tests always come
+    from the main repo's protected copy.
+    """
+    if args.run:
+        record = ledger.get(cfg.ledger_path, args.run)
+        workdir = worker.ensure_worktree(cfg, record["run_id"])
+        head = branch = record["branch"]
+    else:
+        workdir, head = cfg.root, "HEAD"
+        branch = os.environ.get("FORGE_BRANCH") or git.current_branch(cfg.root)
 
     steps: list[gates.GateResult] = []
-    ready = [s for s in specs.spec_ids(cfg.root) if specs.status(cfg.root, s) != "draft"]
+    ready = [s for s in specs.spec_ids(workdir) if specs.status(workdir, s) != "draft"]
     print(f"== spec-lint ({', '.join(ready) or 'no ready specs'})")
-    ok = _lint(cfg, ready)
+    lint_results = [specs.lint(workdir, s) for s in ready]
+    for res in lint_results:
+        print(f"{res.spec_id}: {'OK' if res.ok else ''}" + "".join(f"\n  - {e}" for e in res.errors))
+    ok = all(r.ok for r in lint_results)
     steps.append(gates.GateResult("ci:spec-lint", "pass" if ok else "fail",
                                   f"{len(ready)} non-draft spec(s) linted"))
 
-    print("== unit tests (tests/unit, tests/factory)")
-    code = subprocess.call([sys.executable, "-m", "pytest", "tests/unit", "tests/factory", "-q",
-                            "-p", "no:cacheprovider"], cwd=cfg.root)
-    steps.append(gates.GateResult("ci:tests", "pass" if code == 0 else "fail", "make test"))
+    test_dirs = [d for d in ("tests/unit", "tests/factory") if (workdir / d).is_dir()]
+    print(f"== tests ({', '.join(test_dirs)})")
+    code = subprocess.call([sys.executable, "-m", "pytest", *test_dirs, "-q",
+                            "-p", "no:cacheprovider"], cwd=workdir,
+                           env=dict(os.environ, PYTHONPATH=str(workdir)))
+    steps.append(gates.GateResult("ci:tests", "pass" if code == 0 else "fail", ", ".join(test_dirs)))
 
-    done = [s for s in specs.spec_ids(cfg.root) if specs.status(cfg.root, s) == "done"]
-    files = [cfg.root / "tests" / "acceptance" / specs.acceptance_test_name(s) for s in done]
-    files = [f for f in files if f.exists()]
+    done = [s for s in specs.spec_ids(workdir) if specs.status(workdir, s) == "done"]
+    files = [f for s in done for f in specs.acceptance_tests(cfg.root, s) if f.exists()]
     print(f"== acceptance regression ({', '.join(done) or 'no done specs'})")
     if files:
-        code, out = gates.run_protected_tests(files, cfg.root)
+        code, out = gates.run_protected_tests(files, workdir)
         print(out)
         steps.append(gates.GateResult("ci:acceptance-regression", "pass" if code == 0 else "fail",
                                       f"{len(files)} done spec(s)", gates._tail(out)))
     else:
         steps.append(gates.GateResult("ci:acceptance-regression", "skip", "no done specs"))
 
-    base = _ci_base(cfg)
-    branch = os.environ.get("FORGE_BRANCH") or git.current_branch(cfg.root)
+    base = _ci_base(cfg, head)
     run = {"run_id": "ci", "task": None, "agent": f"ci ({branch})", "base": base or "?",
            "spec": None, "diff_lines": 0}
     print(f"== gates on {branch} vs {cfg.base_branch}")
     if base is None:
         steps.append(gates.GateResult("ci:gates", "error", f"base branch {cfg.base_branch} not found"))
-    elif base == git.head(cfg.root):
+    elif base == git.git(cfg.root, "rev-parse", head).strip():
         steps.append(gates.GateResult("ci:gates", "skip", f"no commits ahead of {cfg.base_branch}"))
     else:
-        changed = git.changed_files(cfg.root, base)
+        changed = git.changed_files(workdir, base, head)
         run["spec"] = _ci_spec(cfg, branch, changed)
-        run["diff_lines"] = git.numstat_lines(cfg.root, base)
-        ctx = gates.GateContext(cfg=cfg, workdir=cfg.root, base=base, head="HEAD", spec=run["spec"])
+        task = re.search(r"(FEAT-\d{3}-T\d+)", branch)
+        run["task"] = task.group(1) if task else None
+        run["diff_lines"] = git.numstat_lines(workdir, base, head)
+        ctx = gates.GateContext(cfg=cfg, workdir=workdir, base=base, head=head,
+                                spec=run["spec"], task=run["task"])
         steps += gates.run_gates(ctx)
     run["verdict"] = gates.verdict(steps)
     md = report.write(cfg.reports, run, [s.to_dict() for s in steps])
     print()
     for s in steps:
         print(f"  {s.name:<26} {s.status:<5} {s.reason}")
-    print(f"\nCI {run['verdict'].upper()}  report: {_rel(cfg, md)}")
+    print(f"\nCI {run['verdict'].upper()}  report: {_rel(cfg, md)}  (make pr-report RUN=ci)")
     return 0 if run["verdict"] == "accepted" else 1
 
 
@@ -464,7 +482,8 @@ def main(argv: list[str] | None = None) -> int:
     add("prune", cmd_prune, "remove worktrees and branches of rejected runs")
     add("gate", cmd_gate, "(re)gate a run", run_opt)
     add("gates", cmd_gates, "list configured gates")
-    add("ci", cmd_ci, "spec-lint, tests, acceptance regression, gates on branch vs main")
+    add("ci", cmd_ci, "spec-lint, tests, acceptance regression, gates on branch vs main",
+        (("--run",), {"default": None, "help": "gate this run's branch as its PR would be"}))
     add("pr-report", cmd_pr_report, "gate report as PR comment markdown", run_opt)
     add("merge", cmd_merge, "merge an accepted run branch into main", run_opt)
     add("metrics", cmd_metrics, "write reports/metrics.md from the ledger")

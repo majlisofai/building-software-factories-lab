@@ -56,6 +56,7 @@ class GateContext:
     base: str
     head: str
     spec: str | None
+    task: str | None = None
 
     def diff(self) -> str:
         return git.diff(self.workdir, self.base, self.head)
@@ -123,7 +124,7 @@ def policy_forbidden_paths(ctx: GateContext) -> GateResult:
 def policy_diff_size(ctx: GateContext) -> GateResult:
     """Fail if added + removed lines exceed max_diff_lines."""
     n, limit = git.numstat_lines(ctx.workdir, ctx.base, ctx.head), ctx.cfg.max_diff_lines
-    stat = git.git(ctx.workdir, "diff", "--stat", f"{ctx.base}..{ctx.head}").strip()
+    stat = git.git(ctx.workdir, "diff", "--stat", f"{ctx.base}..{ctx.head}").rstrip()
     if n > limit:
         return GateResult("policy-diff-size", FAIL, f"{n} changed lines > limit {limit}", stat)
     return GateResult("policy-diff-size", PASS, f"{n} changed lines <= limit {limit}", stat)
@@ -183,14 +184,16 @@ def acceptance(ctx: GateContext) -> GateResult:
     """Run the spec's protected acceptance tests from the main repo."""
     if not ctx.spec:
         return GateResult("acceptance", SKIP, "no spec for this change")
-    protected = ctx.cfg.root / "tests" / "acceptance" / specs.acceptance_test_name(ctx.spec)
-    if not protected.exists():
+    files = specs.acceptance_tests(ctx.cfg.root, ctx.spec, ctx.task)
+    missing = [f for f in files if not f.exists()]
+    if not files or missing:
         return GateResult("acceptance", FAIL, f"no protected acceptance tests for {ctx.spec}",
-                          f"expected {protected.relative_to(ctx.cfg.root)}")
-    code, out = run_protected_tests([protected], ctx.workdir)
+                          "expected " + ", ".join(str(f.relative_to(ctx.cfg.root)) for f in missing))
+    code, out = run_protected_tests(files, ctx.workdir)
     status = PASS if code == 0 else FAIL
+    names = ", ".join(f.name for f in files)
     return GateResult("acceptance", status,
-                      f"{protected.name} (protected copy): {_pytest_summary(out)}", _tail(out))
+                      f"{names} (protected copy): {_pytest_summary(out)}", _tail(out))
 
 
 def coverage(ctx: GateContext) -> GateResult:

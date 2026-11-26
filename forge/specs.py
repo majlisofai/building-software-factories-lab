@@ -62,6 +62,20 @@ def acceptance_test_name(spec_id: str) -> str:
     return f"test_{spec_id.lower().replace('-', '_')}.py"
 
 
+def acceptance_tests(root: Path, spec_id: str, task_id: str | None = None) -> list[Path]:
+    """Protected acceptance test files for a spec, or for one of its tasks.
+
+    A task with its own file (test_feat_102_t2.py for FEAT-102-T2) is gated on that file
+    only; every other task is gated on the spec file (test_feat_102.py).
+    """
+    folder = root / "tests" / "acceptance"
+    stem = acceptance_test_name(spec_id).removesuffix(".py")
+    if task_id:
+        own = folder / f"{stem}_t{task_id.rsplit('-T', 1)[1]}.py"
+        return [own] if own.exists() else [folder / f"{stem}.py"]
+    return sorted(folder.glob(f"{stem}.py")) + sorted(folder.glob(f"{stem}_t*.py"))
+
+
 @dataclass
 class LintResult:
     spec_id: str

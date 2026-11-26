@@ -15,7 +15,11 @@ RUN    ?=
 TASK   ?=
 TASKS  ?=
 SPEC   ?=
-AGENT  ?=
+# AGENT only from the command line: some tools export AGENT=1 into the shell environment.
+# Use FORGE_AGENT for a shell-wide default.
+ifneq ($(origin AGENT),command line)
+AGENT :=
+endif
 run_arg   = $(if $(RUN),--run $(RUN))
 agent_arg = $(if $(AGENT),--agent "$(AGENT)")
 
@@ -125,8 +129,8 @@ gates: venv ## List configured gates in order
 
 ##@ Lab 05: Factory pipeline
 
-ci: venv ## Spec-lint, unit tests, acceptance regression, gates on this branch vs main
-	@$(FORGE) ci
+ci: venv ## CI checks on this checkout, or on a run's branch as its PR ([RUN=<run_id>])
+	@$(FORGE) ci $(run_arg)
 
 pr-report: venv ## Gate report as PR comment markdown (RUN=<run_id>; RUN=ci after make ci)
 	@$(FORGE) pr-report $(run_arg)

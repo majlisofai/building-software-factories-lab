@@ -1,0 +1,79 @@
+Recorded agent run for FEAT-102-T1 (replay agent). forge-replay: turns=10 cost_usd=0.44
+forge-replay-base: c0a20da06cf474a4aa84219f48c65806f5cdad4c
+
+diff --git a/rating/roaming.py b/rating/roaming.py
+new file mode 100644
+index 0000000..9a98d08
+--- /dev/null
++++ b/rating/roaming.py
+@@ -0,0 +1,37 @@
++"""FEAT-102: roaming data charges per subscriber per UTC day never exceed the cap."""
++
++from __future__ import annotations
++
++from collections import defaultdict
++from dataclasses import replace
++from datetime import date, timedelta
++
++from rating.models import Alert, RatedCharge
++
++ROAMING_DAILY_CAP_CENTS = 500
++
++
++def day_of(charge: RatedCharge) -> date:
++    return (charge.started_at + timedelta(hours=1)).date()
++
++
++def apply_roaming_cap(charges: list[RatedCharge]) -> tuple[list[RatedCharge], list[Alert]]:
++    """Reduce roaming data charges so each (subscriber, day) total stays at most the cap.
++
++    One ROAMING_CAP alert is emitted at the charge that brings the day's total to the cap.
++    """
++    spent: dict[tuple[str, date], int] = defaultdict(int)
++    capped: list[RatedCharge] = []
++    alerts: list[Alert] = []
++    for charge in sorted(charges, key=lambda c: c.started_at):
++        if not (charge.roaming and charge.type == "data"):
++            capped.append(charge)
++            continue
++        key = (charge.subscriber, day_of(charge))
++        before = spent[key]
++        amount = min(charge.amount_cents, ROAMING_DAILY_CAP_CENTS - before)
++        spent[key] = before + amount
++        capped.append(replace(charge, amount_cents=amount))
++        if before < ROAMING_DAILY_CAP_CENTS <= spent[key]:
++            alerts.append(Alert(charge.subscriber, "ROAMING_CAP", charge.started_at))
++    return capped, alerts
+diff --git a/tests/unit/test_roaming.py b/tests/unit/test_roaming.py
+new file mode 100644
+index 0000000..e92d171
+--- /dev/null
++++ b/tests/unit/test_roaming.py
+@@ -0,0 +1,27 @@
++from datetime import datetime, timedelta, timezone
++
++from rating.models import RatedCharge
++from rating.roaming import apply_roaming_cap
++
++T0 = datetime(2026, 3, 3, 9, 0, tzinfo=timezone.utc)
++
++
++def charge(n, cents, country="DE", type_="data"):
++    return RatedCharge(f"c{n}", "sub_00000000aa", type_, T0 + timedelta(hours=n), country, 1.0, cents)
++
++
++def test_under_cap_unchanged():
++    charges, alerts = apply_roaming_cap([charge(0, 100), charge(1, 100)])
++    assert [c.amount_cents for c in charges] == [100, 100]
++    assert alerts == []
++
++
++def test_over_cap_is_reduced_and_alerts_once():
++    charges, alerts = apply_roaming_cap([charge(0, 400), charge(1, 400), charge(2, 400)])
++    assert [c.amount_cents for c in charges] == [400, 100, 0]
++    assert len(alerts) == 1
++
++
++def test_home_charges_untouched():
++    charges, _ = apply_roaming_cap([charge(0, 900, country="NL")])
++    assert charges[0].amount_cents == 900

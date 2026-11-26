@@ -1,0 +1,65 @@
+Recorded agent run for FEAT-101-T1 (replay agent). forge-replay: turns=6 cost_usd=0.24
+forge-replay-base: c0a20da06cf474a4aa84219f48c65806f5cdad4c
+
+diff --git a/rating/alerts.py b/rating/alerts.py
+new file mode 100644
+index 0000000..4097e7a
+--- /dev/null
++++ b/rating/alerts.py
+@@ -0,0 +1,28 @@
++"""FEAT-101: allowance alerts at 80% and 100% of the monthly home data allowance."""
++
++from __future__ import annotations
++
++from collections import defaultdict
++from collections.abc import Iterable
++
++from rating.models import Alert, UsageEvent
++from rating.plans import PLANS
++
++
++def allowance_alerts(events: Iterable[UsageEvent]) -> list[Alert]:
++    """Alert when cumulative home data this month is at or above 80% / 100% of the allowance."""
++    used: dict[tuple[str, str], float] = defaultdict(float)
++    alerts: list[Alert] = []
++    for event in sorted(events, key=lambda e: e.started_at):
++        if event.type != "data" or event.roaming:
++            continue
++        allowance = PLANS[event.plan].data_mb
++        if allowance is None:
++            continue
++        key = (event.subscriber, event.started_at.strftime("%Y-%m"))
++        used[key] += event.quantity
++        if used[key] >= allowance * 0.8:
++            alerts.append(Alert(event.subscriber, "ALLOWANCE_80", event.started_at))
++        if used[key] >= allowance:
++            alerts.append(Alert(event.subscriber, "ALLOWANCE_100", event.started_at))
++    return alerts
+diff --git a/tests/unit/test_alerts.py b/tests/unit/test_alerts.py
+new file mode 100644
+index 0000000..786c755
+--- /dev/null
++++ b/tests/unit/test_alerts.py
+@@ -0,0 +1,22 @@
++from datetime import datetime, timezone
++
++from rating.alerts import allowance_alerts
++from rating.models import UsageEvent
++
++T0 = datetime(2026, 3, 5, 10, 0, tzinfo=timezone.utc)
++
++
++def ev(mb, plan="S", country="NL"):
++    return UsageEvent("e1", "sub_00000000aa", plan, "data", T0, country, mb)
++
++
++def test_below_80_percent_no_alert():
++    assert allowance_alerts([ev(1000)]) == []
++
++
++def test_80_percent_alert():
++    assert [a.kind for a in allowance_alerts([ev(1700)])] == ["ALLOWANCE_80"]
++
++
++def test_100_percent_alerts():
++    assert [a.kind for a in allowance_alerts([ev(2100)])] == ["ALLOWANCE_80", "ALLOWANCE_100"]

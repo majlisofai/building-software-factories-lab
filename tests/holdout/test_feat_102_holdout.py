@@ -21,7 +21,7 @@ def amounts(charges):
     return [c.amount_cents for c in charges]
 
 
-def test_day_boundary_is_utc_midnight():
+def test_case_1():
     charges, alerts = apply_roaming_cap([
         charge(1, 400, at(3, 23, 30)),
         charge(2, 400, at(4, 0, 30)),
@@ -31,7 +31,7 @@ def test_day_boundary_is_utc_midnight():
     assert [a.at for a in alerts] == [at(4, 22, 0)]
 
 
-def test_late_evening_charges_share_one_day():
+def test_case_2():
     charges, alerts = apply_roaming_cap([
         charge(1, 300, at(3, 22, 30)),
         charge(2, 300, at(3, 23, 59)),
@@ -40,7 +40,7 @@ def test_late_evening_charges_share_one_day():
     assert len(alerts) == 1
 
 
-def test_exact_cap_alerts_once_and_next_charge_is_free():
+def test_case_3():
     charges, alerts = apply_roaming_cap([
         charge(1, 250, at(3, 9)),
         charge(2, 250, at(3, 10)),
@@ -50,7 +50,7 @@ def test_exact_cap_alerts_once_and_next_charge_is_free():
     assert [a.at for a in alerts] == [at(3, 10)]
 
 
-def test_multiple_countries_share_one_cap():
+def test_case_4():
     charges, alerts = apply_roaming_cap([
         charge(1, 300, at(3, 9), country="DE"),
         charge(2, 300, at(3, 15), country="FR"),
@@ -60,7 +60,7 @@ def test_multiple_countries_share_one_cap():
     assert len(alerts) == 1
 
 
-def test_home_and_non_data_charges_are_not_capped():
+def test_case_5():
     charges, alerts = apply_roaming_cap([
         charge(1, 600, at(3, 9), country="NL"),
         charge(2, 700, at(3, 10), country="DE", type_="voice"),
@@ -70,7 +70,7 @@ def test_home_and_non_data_charges_are_not_capped():
     assert alerts == []
 
 
-def test_subscribers_have_separate_caps():
+def test_case_6():
     charges, alerts = apply_roaming_cap([
         charge(1, 500, at(3, 9), sub="sub_00000000aa"),
         charge(2, 300, at(3, 9, 5), sub="sub_00000000bb"),

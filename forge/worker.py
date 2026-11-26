@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +25,7 @@ from forge.config import Config
 TURNS_RE = re.compile(r'"?(?:num_turns|turns)"?\s*[:=]\s*(\d+)')
 COST_RE = re.compile(r'"?(?:total_cost_usd|cost_usd)"?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)')
 HIDDEN_FROM_AGENTS = "tests/holdout"
+REPLAY_BASE_RE = re.compile(r"forge-replay-base:\s*([0-9a-f]{7,40})")
 
 
 def now() -> str:
@@ -84,20 +86,47 @@ def _hide_holdout(workdir: Path) -> None:
     files = git.git(workdir, "ls-files", HIDDEN_FROM_AGENTS).split()
     if files:
         git.git(workdir, "update-index", "--skip-worktree", *files)
-        for f in files:
-            (workdir / f).unlink()
+        shutil.rmtree(workdir / HIDDEN_FROM_AGENTS)
 
 
-def _replay(cfg: Config, task: str, candidate: str, workdir: Path) -> tuple[int, str]:
+def _create_worktree(cfg: Config, run_id: str, base: str) -> Path:
+    workdir = worktree_path(cfg, run_id)
+    git.git(cfg.root, "worktree", "add", "-q", "-b", f"forge/{run_id}", str(workdir), base)
+    _hide_holdout(workdir)
+    return workdir
+
+
+def _apply(patch: Path, workdir: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workdir,
+                          capture_output=True, text=True)
+
+
+def _replay(cfg: Config, task: str, candidate: str, run_id: str, base: str) -> tuple[int, str, str]:
+    """Apply a recorded patch. Returns (exit code, transcript, base commit used).
+
+    Patches are recorded against a fixed commit (forge-replay-base in the header). When a
+    patch no longer applies to the current main (the feature was merged), the run's worktree
+    is recreated from that commit so the same candidate can still be run and gated.
+    """
     patch = cfg.root / "replays" / task / f"{candidate}.patch"
     if not patch.exists():
         available = sorted(p.stem for p in (cfg.root / "replays" / task).glob("*.patch"))
-        return 1, f"no replay {patch.relative_to(cfg.root)}; available: {', '.join(available) or 'none'}"
-    proc = subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=workdir,
-                          capture_output=True, text=True)
+        listing = ", ".join(available) or "none"
+        return 1, f"no replay {patch.relative_to(cfg.root)}; available: {listing}", base
     header = patch.read_text(encoding="utf-8").split("\ndiff --git", 1)[0]
-    log = f"$ git apply {patch.relative_to(cfg.root)}\n{proc.stdout}{proc.stderr}\n{header}\n"
-    return proc.returncode, log
+    workdir = worktree_path(cfg, run_id)
+    proc = _apply(patch, workdir)
+    log = f"$ git apply {patch.relative_to(cfg.root)}\n{proc.stdout}{proc.stderr}"
+    recorded = REPLAY_BASE_RE.search(header)
+    if proc.returncode != 0 and recorded and git.ref_exists(cfg.root, f"{recorded.group(1)}^{{commit}}"):
+        remove_worktree(cfg, run_id)
+        git.git(cfg.root, "branch", "-D", f"forge/{run_id}")
+        base = git.git(cfg.root, "rev-parse", recorded.group(1)).strip()
+        workdir = _create_worktree(cfg, run_id, base)
+        proc = _apply(patch, workdir)
+        log += (f"patch does not apply to main; worktree recreated from recorded base {base[:10]}\n"
+                f"$ git apply {patch.relative_to(cfg.root)}\n{proc.stdout}{proc.stderr}")
+    return proc.returncode, f"{log}\n{header}\n", base
 
 
 def _run_command(cfg: Config, agent: str, prompt: str, workdir: Path) -> tuple[int, str, bool]:
@@ -126,8 +155,7 @@ def run_task(cfg: Config, task: str, agent: str | None = None, gate: bool = True
     base = git.head(cfg.root)
     for d in (cfg.worktrees, cfg.transcripts, cfg.prompts):
         d.mkdir(parents=True, exist_ok=True)
-    git.git(cfg.root, "worktree", "add", "-q", "-b", f"forge/{run_id}", str(workdir), base)
-    _hide_holdout(workdir)
+    _create_worktree(cfg, run_id, base)
     (cfg.prompts / f"{run_id}.md").write_text(prompt, encoding="utf-8")
 
     record: dict[str, Any] = {
@@ -138,7 +166,8 @@ def run_task(cfg: Config, task: str, agent: str | None = None, gate: bool = True
     }
     timed_out = False
     if agent.startswith("replay:"):
-        code, transcript = _replay(cfg, task, agent.split(":", 1)[1], workdir)
+        code, transcript, base = _replay(cfg, task, agent.split(":", 1)[1], run_id, base)
+        record["base"] = base
     else:
         code, transcript, timed_out = _run_command(cfg, agent, prompt, workdir)
     (cfg.transcripts / f"{run_id}.log").write_text(transcript, encoding="utf-8")
@@ -176,7 +205,8 @@ def run_task(cfg: Config, task: str, agent: str | None = None, gate: bool = True
 def gate_run(cfg: Config, record: dict[str, Any]) -> dict[str, Any]:
     workdir = ensure_worktree(cfg, record["run_id"])
     ctx = gates.GateContext(cfg=cfg, workdir=workdir, base=record["base"],
-                            head=f"forge/{record['run_id']}", spec=record["spec"])
+                            head=f"forge/{record['run_id']}", spec=record["spec"],
+                            task=record["task"])
     results = gates.run_gates(ctx)
     record = dict(record, gates={r.name: {"status": r.status, "reason": r.reason} for r in results},
                   verdict=gates.verdict(results))
