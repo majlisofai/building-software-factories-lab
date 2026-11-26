@@ -104,3 +104,12 @@ def test_earlier_real_specs_run_mistyped_a_subscriber(tmp_path):
     assert len(subs) == 500 and "sub_bf40ef3935" in subs
     assert lint.specs(text, subscribers=subs) == [
         "evidence scenario E4 names subscriber sub_bf40ef395, which is not in the sample data (seed 42)"]
+
+
+def test_oneshot_plan_has_no_code_map():
+    """The real plan job's story 2.2 came back on BMad's oneshot route: Intent, Implementation Notes,
+    Verification, and no Code Map or Tasks & Acceptance."""
+    oneshot = ("---\nstatus: ready-for-dev\nroute: oneshot\n---\n\n## Intent\nx\n\n## Implementation Notes\ny\n\n"
+               "## Verification\nz\n")
+    assert lint.plan(oneshot, "2.2") == []
+    assert any("Code Map" in p for p in lint.plan(oneshot.replace("route: oneshot", "route: full"), "2.2"))

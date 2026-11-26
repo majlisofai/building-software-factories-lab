@@ -15,7 +15,8 @@ INTENT_SECTIONS = ("Problem", "Users", "Outcome", "Requirements", "Must not chan
                    "Interview reference")
 SPECS_SECTIONS = ("Requirements", "Constraints", "Done when", "Boundaries", "Stories")
 ARCH_SECTIONS = ("Stack", "Modules", "Interfaces", "Decisions")
-PLAN_SECTIONS = ("Code Map", "Tasks & Acceptance")
+PLAN_SECTIONS = ("Code Map", "Tasks & Acceptance")          # bmad-build-auto, route: full
+ONESHOT_PLAN_SECTIONS = ("Intent", "Verification")         # route: oneshot drops the full-route sections
 PLACEHOLDER_RE = re.compile(r"\b(TODO|TBD|FIXME)\b")
 STORY_RE = re.compile(r"^### +(\d+\.\d+) +(.+?)\s*$", re.M)
 R_LINE_RE = re.compile(r"^\*\*(R\d+)\*\*\s+(.+)$")
@@ -272,7 +273,8 @@ def plan(text: str, story: str) -> list[str]:
         reason = fm.get("blocked_reason", "")
         errors.append(f"plan {story}: status is '{fm.get('status', 'missing')}', not ready-for-dev"
                       + (f" ({reason})" if reason else ""))
-    errors += [f"plan {story}: {e}" for e in _missing(sections(text), PLAN_SECTIONS)]
+    required = ONESHOT_PLAN_SECTIONS if fm.get("route") == "oneshot" else PLAN_SECTIONS
+    errors += [f"plan {story}: {e}" for e in _missing(sections(text), required)]
     return errors
 
 
