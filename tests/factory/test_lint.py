@@ -93,3 +93,14 @@ def test_evidence_scenario_must_name_a_subscriber_in_the_sample_data():
     assert not any("sample data" in p for p in lint.specs(text.replace("sub_bf40ef395", "sub_bf40ef3935"),
                                                           subscribers={"sub_bf40ef3935"}))
     assert not any("sample data" in p for p in lint.specs(text))  # no data given: not checked
+
+
+def test_earlier_real_specs_run_mistyped_a_subscriber(tmp_path):
+    """An earlier real specs run (GLM-5.3) wrote `sub_bf40ef395` for the feed's `sub_bf40ef3935`."""
+    from factory import stages
+
+    text = (Path(__file__).parent / "data/specs-earlier-real-run.md").read_text()
+    subs = stages.sample_subscribers(stages.sample_data(tmp_path))
+    assert len(subs) == 500 and "sub_bf40ef3935" in subs
+    assert lint.specs(text, subscribers=subs) == [
+        "evidence scenario E4 names subscriber sub_bf40ef395, which is not in the sample data (seed 42)"]

@@ -7,16 +7,17 @@ approves. BMad agents (https://docs.bmad-method.org/) do each stage's work; the 
 tests, and screenshots prove it.
 
 ```text
-Requester ──interview──▶ intent.md ──▶ GitLab issue (label adlc::ready)     ← requester signs by labelling
+Requester ──interview──▶ intent.md ──▶ GitLab issue (adlc::draft) ──requester adds adlc::ready──▶ signed
                                          │ picked up by the pipeline
    ┌─────────────────────────────────────┘
    ▼  GitLab CI pipeline on branch adlc/<iid>-<slug>
  pickup ─▶ specs ─▶ plan ─▶ review ─▶ build ─▶ test ─▶ evidence ─▶ mr ─▶ human approver merges or closes
 ```
 
-People decide at exactly two points: the **requester** approves `intent.md` (creating the issue with
-label `adlc::ready` is the sign-off) and the **approver** decides on the **merge request**. Everything
-in between runs unattended in CI and reports progress as comments on the issue.
+People decide at exactly two points: the **requester** approves `intent.md` (`make ticket` opens the
+issue as `adlc::draft`; the requester reads it on GitLab and signs by adding the label `adlc::ready`)
+and the **approver** decides on the **merge request**. Everything in between runs unattended in CI
+and reports progress as comments on the issue.
 
 The product is the Nimbus Mobile **usage-rating service** (a fictional operator), built greenfield:
 `product/` starts empty except a small web skeleton that the agents fill.
@@ -43,7 +44,8 @@ the recorded run (replay mode):
 ```bash
 export ADLC_OFFLINE=1
 make intake                       # Mary's recorded questions; your answers go to intake/interview.md
-make intent-lint ticket tickets   # issue #1 with label adlc::ready (in the fake GitLab)
+make intent-lint ticket tickets   # issue #1 with label adlc::draft (in the fake GitLab)
+make ready ISSUE=1                # the requester signs: adlc::draft -> adlc::ready
 make stage STAGE=pickup           # branch adlc/1-..., intent copied from the issue
 for s in specs plan review build test; do make stage STAGE=$s ISSUE=1; done
 make setup-evidence               # once: Playwright + Chromium for screenshots
@@ -85,22 +87,26 @@ issue comments and the merge request.
 |---|---|---|---|---|
 | (local) intake | Mary, `bmad-agent-analyst`, interactive | brief, requester answers | `intake/intent.md`, `intake/interview.md` | — |
 | pickup | factory | issues labelled `adlc::ready` | branch `adlc/<iid>-<slug>`, `adlc/<iid>/intent.md` from the issue body, label `adlc::in-progress`, issue comment, stage pipeline | no ready issue: exits 0, no-op |
-| specs | John, `bmad-agent-pm` (PRD), then Sofia, `bmad-agent-po` (requirements, slicing into stories a person can verify end to end); then acceptance tests (a factory prompt, not a BMad skill) | `intent.md` | `specs.md` (requirements `R1…` with sources, constraints, done when, boundaries, stories `1.1…` with covers/verify/after/unknown, evidence scenarios, notes), `tests/acceptance/test_story_*.py`; open questions and assumptions posted on the issue | specs lint fails: a requirement without id or source, a done-when check without a concrete value, a story covering no requirement, an open question that blocks a story |
+| specs | John, `bmad-agent-pm` (PRD), then Sofia, `bmad-agent-po` (requirements, slicing into stories a person can verify end to end); then acceptance tests (a factory prompt, not a BMad skill) | `intent.md` | `specs.md` (requirements `R1…` with sources, constraints, done when, boundaries, stories `1.1…` with covers/verify/after/unknown, evidence scenarios, notes), `tests/acceptance/test_story_*.py`; open questions and assumptions posted on the issue | specs lint fails after one fix round (`[specs] lint_fix_rounds`: the draft is kept as `specs-draft-1.md` and Sofia gets the lint report, `prompts/specs-fix.md`): a requirement without id or source, a done-when check without a concrete value, a story covering no requirement, an evidence scenario naming a subscriber that is not in the seed-42 sample data, a missing acceptance test, an open question that blocks a story (no fix round: the requester answers it) |
 | plan | Winston, `bmad-agent-architect`; then Amelia's `bmad-build-auto` "Halt after planning." per story | `specs.md`, acceptance tests | `architecture.md`, `plans/<story>.md`, `plan.md` index | a plan is not `ready-for-dev` |
-| review | fresh reviewer: `bmad-review` (adversarial and edge case lenses) on a different model | specs, architecture, plans | `review.md`: verdict `approve` / `revise`, findings tied to R ids | verdict `revise` after `max_revise_loops` plan re-runs |
+| review | fresh reviewer: `bmad-review` (adversarial and edge case lenses) on a different model (a warning on the issue and in the ledger when `ADLC_MODEL_REVIEW` resolves to the plan's model) | specs, architecture, plans | `review.md`: verdict `approve` / `revise`, findings tied to R ids; each round kept as `reviews/review-<n>.md` | verdict `revise` after `max_revise_loops` plan re-runs |
 | build | `bmad-build-auto` resumed per story (escalation model on one retry) | approved plans | one commit per story (`ADLC-Story:` trailer) | a story ends `blocked` (reason posted on the issue) |
 | test | factory | branch | JUnit XML (unit, acceptance, holdout, gates) for the MR test widget, `gates.md`, `test.md` | any gate fails |
 | evidence | factory | running web view | one Playwright screenshot per evidence scenario from `specs.md` (falls back to the `adlc.toml` pages), `evidence.md` listing file, scenario, requirement ids, what to look for | the app does not start or a scenario page fails |
 | mr | factory + `bmad-code-review` (thorough, findings only) | everything above | merge request with links, test summary, gate table, screenshots with their captions; code review as an MR comment; label `adlc::in-review`; a check pipeline (`mr-check`) on the MR head so the MR test widget shows the JUnit results | — |
 
-Labels (created by `make project-setup` or the first pickup): `adlc::ready` (requester signed the
+Seven labels (created by `make project-setup`, `make ticket`, or the first pickup): `adlc::draft` (the
+issue is open for the requester to read; pickup ignores it), `adlc::ready` (requester signed the
 intent), `adlc::in-progress` (a pipeline works on it), `adlc::blocked` (a stage failed or the intent
 does not lint; the reason is the last comment), `adlc::in-review` (MR waiting for the approver),
-`adlc::done` (merged), `adlc::rejected` (MR closed without merge). After the approver acts,
-`close-out` (on the default branch) and every `pickup` reconcile labels: a merged MR closes the issue
-with `adlc::done`; a closed MR gets `adlc::rejected` and the approver's last comment on the MR is
-recorded on the issue as the reason. To re-run a blocked issue, fix its description and label it
-`adlc::ready` again.
+`adlc::done` (merged), `adlc::rejected` (MR closed without merge). The requester signs by adding
+`adlc::ready` in the GitLab UI or with `make ready ISSUE=<iid>`, which also removes the other
+`adlc::` labels (GitLab makes scoped labels exclusive only on Premium; on CE the factory swaps them).
+After the approver acts, `close-out` (on the default branch) and every `pickup` reconcile labels: a
+merged MR closes the issue with `adlc::done`; a closed MR gets `adlc::rejected` and the approver's
+last comment on the MR is recorded on the issue as the reason. To re-run a blocked issue, fix its
+description and label it `adlc::ready` again (`make ready ISSUE=<iid>`); the re-run works on a new
+branch `adlc/<iid>-<slug>-r2`, and `make metrics failures` read the ledgers of every run branch.
 
 ### Gates (test job, in `adlc.toml` order, fail fast)
 
@@ -164,7 +170,7 @@ the default branch; removed from the working tree while the build agent runs).
 
 `make project-setup` (maintainer token in `ADLC_GITLAB_TOKEN`/`ADLC_PROJECT`, or `.adlc/local-gitlab.env`):
 
-- creates the six `adlc::` labels;
+- creates the seven `adlc::` labels;
 - protects the default branch (push and merge: **Maintainers**, no force push) and the wildcard
   **`adlc/*`** (push and merge: Developers, no force push). GitLab gives protected variables only to
   pipelines on protected branches; the stage jobs run on `adlc/<iid>-<slug>`, so without this
@@ -173,8 +179,10 @@ the default branch; removed from the working tree while the build agent runs).
   `write_repository`) and stores it as `ADLC_GITLAB_TOKEN` (masked, protected). On GitLab Free/CE a
   bot cannot be kept from approving, but a Developer cannot merge into a branch where only
   Maintainers may merge: **only a person merges** (`--reuse-token` uses your own token instead);
-- sets `ADLC_AGENT`, `ADLC_IMAGE`, `ADLC_GITLAB_URL` (`CI_GITLAB_URL=...`), and `OPENROUTER_API_KEY`
-  (masked, protected) when it is set in your shell;
+- sets `ADLC_AGENT`, `ADLC_IMAGE` (from `ADLC_IMAGE` in your shell, else `[ci] image` in
+  `adlc.toml`), `ADLC_GITLAB_URL` (`CI_GITLAB_URL=...`), any `ADLC_MODEL*` in your shell, and
+  `OPENROUTER_API_KEY` (masked, protected) when it is set in your shell. Variables that already exist
+  in the project are kept (the class's image, models, and token stay); `FORCE=1` overwrites them;
 - creates the pickup schedule.
 
 ### CI/CD variables (project settings)
@@ -202,9 +210,9 @@ issue, the branch, and the merge request. Fell behind? Check out the next start 
 
 | Lab | Milestone | Commands | Jobs in `.gitlab-ci.yml` at the lab's start tag |
 |---|---|---|---|
-| 01 Intent to ticket | interview → `intent.md` → GitLab issue | `make intake intent-lint ticket tickets` | `factory-check` (tag `lab-01-start`, = main) |
-| 02 Pipeline pickup | runner, variables, schedule, pickup job, branch, issue comments | `make ci-lint schedule trigger ISSUE=1 pipeline` | `factory-check` (tag `lab-02-start`) |
-| 03 Specs stage | specs job, specs lint, acceptance tests on the branch | `make pipeline ISSUE=1`, `make stage STAGE=specs ISSUE=1` | + workflow rules, `pickup` (tag `lab-03-start`) |
+| 01 Intent to ticket | interview → `intent.md` → GitLab issue (draft), requester signs | `make intake intent-lint ticket tickets ready ISSUE=1` | `factory-check` (tag `lab-01-start`, = main) |
+| 02 Pipeline pickup | runner, variables, schedule, pickup job, branch, issue comments | `make project-setup ci-lint schedule`, `make ready ISSUE=1`, `make trigger ISSUE=1 pipeline` | `factory-check` (tag `lab-02-start`) |
+| 03 Specs stage | specs job, specs lint (with one fix round), acceptance tests on the branch | `make pipeline ISSUE=1`, `make specs-lint ISSUE=1`, `make stage STAGE=specs ISSUE=1` | + workflow rules, `pickup` (tag `lab-03-start`) |
 | 04 Plan and review | plan job (architecture + plans), review job with revise loop | `make stage STAGE=plan ISSUE=1`, `STAGE=review` | + `specs` (tag `lab-04-start`) |
 | 05 Build, test, evidence | build job, test job with gates + JUnit, evidence job with screenshots | `make stage STAGE=build ISSUE=1`, `test`, `evidence`; `ADLC_REPLAY_CANDIDATE=cand-N` | + `plan`, `review` (tag `lab-05-start`) |
 | 06 MR and approval | mr job, approve/reject, metrics, failure classes; brownfield next | `make stage STAGE=mr ISSUE=1`, `make metrics failures` | + `build`, `test`, `evidence` (tag `lab-06-start`); complete pipeline with `mr`, `mr-check`, `close-out`: tag `lab-06-done` |
@@ -216,8 +224,9 @@ All prompts are in `prompts/` from the start, for you to read and tune.
 ```text
 Environment     help setup setup-evidence test smoke clean status bmad-install generate serve
 Local GitLab    gitlab-up gitlab-down gitlab-token runner-register ci-image gitlab-project project-setup
-Lab 01          intake intent-lint ticket tickets
-Lab 02          ci-lint trigger ISSUE= pipeline [ISSUE=] schedule
+Lab 01          intake intent-lint ticket ready ISSUE= tickets
+Lab 02          project-setup ci-lint schedule ready ISSUE= trigger ISSUE= pipeline [ISSUE=]
+Lab 03          specs-lint ISSUE=
 Labs 03-06      stage STAGE=pickup|specs|plan|review|build|test|evidence|mr ISSUE=<iid>
 Lab 06          metrics failures
 ```
@@ -242,7 +251,7 @@ make gitlab-token      # .adlc/local-gitlab.env with ADLC_GITLAB_URL and ADLC_GI
 make runner-register   # instance runner, docker executor, network local-gitlab_default
 git checkout lab-06-done && make gitlab-project && git checkout main
                        # project root/nimbus-factory with the complete pipeline, then make project-setup
-make intake ticket && make trigger ISSUE=1 && make pipeline ISSUE=1
+make intake ticket && make ready ISSUE=1 && make trigger ISSUE=1 && make pipeline ISSUE=1
 make gitlab-down
 ```
 
@@ -277,7 +286,7 @@ cost per stage.
 |---|---|
 | `prompts/<x>.md not found` | You are on an old checkout; `git checkout main -- prompts/` |
 | `set ADLC_GITLAB_URL, ADLC_GITLAB_TOKEN and ADLC_PROJECT` | Export them, run `make gitlab-token`, or use `ADLC_OFFLINE=1` |
-| Pickup says "nothing to do" | The issue needs label `adlc::ready`; a blocked intent is labelled `adlc::blocked` with the lint problems in a comment |
+| Pickup says "nothing to do" | The issue needs label `adlc::ready` (`make ticket` opens it as `adlc::draft`: `make ready ISSUE=<iid>`); a blocked intent is labelled `adlc::blocked` with the lint problems in a comment |
 | Stage jobs do not start after pickup | `ADLC_GITLAB_TOKEN` needs `api` scope (pickup starts the branch pipeline through the API) |
 | `git push ... does not support push options` | The remote must accept `-o ci.skip` (GitLab does; a bare test repo needs `receive.advertisePushOptions`) |
 | Evidence: `playwright is not installed` | `make setup-evidence` (the CI image has it) |

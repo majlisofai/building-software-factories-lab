@@ -224,3 +224,13 @@ def test_specs_lint_command(factory, capsys):
     assert cmd_specs_lint(factory.cfg, argparse.Namespace(issue=issue["iid"])) == 1
     out = capsys.readouterr().out
     assert f"  - story 1.1: acceptance test {first_test} not found" in out and "specs.md: 1 problem(s)" in out
+
+
+def test_a_retried_stage_puts_a_blocked_issue_back_in_progress(factory):
+    issue = factory.ticket()
+    started = stages.pickup(factory.cfg, factory.gl, None, start_pipeline=False)
+    factory.gl.update_issue(issue["iid"], add=[LABEL("blocked")], remove=[LABEL("in-progress")])
+    job = factory.job(issue["iid"], started["branch"])
+    stages.run(job, "specs")
+    labels = factory.store.issue(issue["iid"])["labels"]
+    assert LABEL("in-progress") in labels and LABEL("blocked") not in labels

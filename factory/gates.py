@@ -1,9 +1,10 @@
 """Gates of the test job. Each returns a status, a one-line reason, and evidence.
 
 Gates run in adlc.toml order and stop at the first failure (fail fast, cheap first). Test gates
-write JUnit XML to reports/junit/ for the merge request's test widget. Acceptance tests run from
-the copy frozen at the specs job's commit, holdout tests from the default branch, both outside
-the working tree, so an agent that edits or deletes its copy gains nothing.
+write JUnit XML to reports/junit/ for the merge request's test widget. Acceptance tests run as frozen
+at the specs job's commit and holdout tests as they are on the default branch, written over the
+working tree's copies for the run and restored after, so an agent that edits or deletes its copy
+gains nothing.
 """
 
 from __future__ import annotations
@@ -12,8 +13,8 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -190,28 +191,37 @@ def lint(ctx: GateContext) -> GateResult:
 # --- test gates -----------------------------------------------------------------------------
 
 
-def _pytest(ctx: GateContext, name: str, targets: list[str], rootdir: str | None = None) -> GateResult:
+def _pytest(ctx: GateContext, name: str, targets: list[str]) -> GateResult:
     junit = []
     if ctx.junit_dir:
         ctx.junit_dir.mkdir(parents=True, exist_ok=True)
         junit = [f"--junitxml={ctx.junit_dir / f'{name}.xml'}", "-o", f"junit_suite_name={name}"]
-    extra = ["--rootdir", rootdir] if rootdir else []
-    code, out = _run([sys.executable, "-m", "pytest", *targets, "-q", "-p", "no:cacheprovider",
-                      *extra, *junit], ctx.workdir)
+    code, out = _run([sys.executable, "-m", "pytest", *targets, "-q", "-p", "no:cacheprovider", *junit],
+                     ctx.workdir)
     if code == 5:  # no tests collected
         return GateResult(name, FAIL, "no tests collected", tail(out))
     return GateResult(name, PASS if code == 0 else FAIL, pytest_summary(out), tail(out))
 
 
-def _frozen_copy(ctx: GateContext, ref: str, folder: str, tmp: Path) -> list[str]:
+@contextmanager
+def _frozen(ctx: GateContext, ref: str, folder: str) -> Iterator[list[str]]:
+    """`folder` exactly as it is at `ref`, at its own paths in the working tree (tests find the repo
+    layout, data/usage/ and conftest.py there), restored afterwards. Yields the test files."""
     files = [f for f in repo.ls_tree(ctx.workdir, ref, folder) if f.endswith(".py")]
-    out = []
-    for f in files:
-        dest = tmp / Path(f).name
-        dest.write_text(repo.show(ctx.workdir, ref, f), encoding="utf-8")
-        if Path(f).name.startswith("test_"):
-            out.append(str(dest))
-    return out
+    saved: dict[Path, bytes | None] = {}
+    try:
+        for f in files:
+            path = ctx.workdir / f
+            saved[path] = path.read_bytes() if path.exists() else None
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(repo.show(ctx.workdir, ref, f), encoding="utf-8")
+        yield [f for f in files if Path(f).name.startswith("test_")]
+    finally:
+        for path, data in saved.items():
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(data)
 
 
 def unit(ctx: GateContext) -> GateResult:
@@ -223,22 +233,20 @@ def acceptance(ctx: GateContext) -> GateResult:
     """The acceptance tests as frozen by the specs job, run against the branch's code."""
     if not ctx.specs_commit:
         return GateResult("acceptance", ERROR, "no specs commit in the ledger")
-    with tempfile.TemporaryDirectory(prefix="adlc-acceptance-") as tmp:
-        files = _frozen_copy(ctx, ctx.specs_commit, "tests/acceptance", Path(tmp))
+    with _frozen(ctx, ctx.specs_commit, "tests/acceptance") as files:
         if not files:
             return GateResult("acceptance", FAIL, "no acceptance tests at the specs commit")
-        r = _pytest(ctx, "acceptance", files, tmp)
+        r = _pytest(ctx, "acceptance", files)
     r.reason = f"{len(files)} file(s) frozen at {ctx.specs_commit[:10]}: {r.reason}"
     return r
 
 
 def holdout(ctx: GateContext) -> GateResult:
     """Held-out tests from the default branch; agents never see them."""
-    with tempfile.TemporaryDirectory(prefix="adlc-holdout-") as tmp:
-        files = _frozen_copy(ctx, ctx.default_ref, "tests/holdout", Path(tmp))
+    with _frozen(ctx, ctx.default_ref, "tests/holdout") as files:
         if not files:
             return GateResult("holdout", SKIP, f"no holdout tests on {ctx.default_ref}")
-        r = _pytest(ctx, "holdout", files, tmp)
+        r = _pytest(ctx, "holdout", files)
     r.reason = f"{len(files)} file(s): {r.reason}"
     return r
 

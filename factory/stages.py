@@ -763,4 +763,8 @@ RUNNERS = {"specs": specs, "plan": plan, "review": review, "build": build, "test
 
 def run(job: Job, name: str) -> None:
     job.stage = name
+    if label("blocked") in job.issue.get("labels", []):
+        # a failed stage retried (GitLab "Retry"): the issue is in progress again
+        job.gl.update_issue(job.iid, add=[label("in-progress")], remove=[label("blocked")])
+        job.issue["labels"] = [lb for lb in job.issue["labels"] if lb != label("blocked")] + [label("in-progress")]
     RUNNERS[name](job)
