@@ -42,7 +42,7 @@ setup-evidence: venv ## Install Playwright + Chromium to run the evidence stage 
 	$(PY) -m playwright install chromium
 
 test: venv ## Unit tests: product, generator, factory with a fake GitLab API (no network, no agent)
-	$(PY) -m pytest tests/unit -q
+	$(PY) -m pytest tests/unit tests/factory -q
 
 smoke: ## Host smoke checks from smoke-checks.txt
 	scripts/smoke-host.sh .
