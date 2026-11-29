@@ -12,6 +12,8 @@ pptx/
 pptx-*/
 *.pptx
 *.pdf
+html/
+html-*/
 packages/
 /.adlc/
 /intake/
