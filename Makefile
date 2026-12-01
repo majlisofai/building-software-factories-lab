@@ -16,8 +16,8 @@ STAGE ?=
 issue_arg = $(if $(ISSUE),--issue $(ISSUE))
 
 .PHONY: help setup setup-evidence test smoke clean status bmad-install generate serve venv \
-	gitlab-up gitlab-down gitlab-token runner-register gitlab-project ci-image project-setup \
-	intake intent-lint ticket ready tickets ci-lint trigger pipeline schedule stage specs-lint metrics failures
+	ci-image project-setup intake intent-lint ticket ready tickets actions-lint trigger runs \
+	stage specs-lint metrics failures
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} \
@@ -37,98 +37,77 @@ setup: ## Create .venv and install pinned requirements
 	$(PY) -m pip install -q -r requirements.txt
 	@$(PY) --version
 
-setup-evidence: venv ## Install Playwright + Chromium to run the evidence stage locally
+setup-evidence: venv ## Install Playwright and Chromium for local evidence runs
 	$(PY) -m pip install -q -r requirements-evidence.txt
 	$(PY) -m playwright install chromium
 
-test: venv ## Unit tests: product, generator, factory with a fake GitLab API (no network, no agent)
+test: venv ## Product, generator, and factory tests against the GitHub fake
 	$(PY) -m pytest tests/unit tests/factory -q
 
 smoke: ## Host smoke checks from smoke-checks.txt
 	scripts/smoke-host.sh .
 
-clean: ## Remove reports/, data/usage/, intake/, offline GitLab state
+clean: ## Remove generated reports, usage data, intake files, and offline GitHub state
 	rm -rf reports data/usage intake .adlc/offline
 
-status: venv ## Agent mode, recording, GitLab target, prompts, CI jobs
+status: venv ## Agent mode, GitHub target, recording, prompts, and workflows
 	@$(FACTORY) status
 
-bmad-install: ## Reinstall the pinned BMad skills (.claude/skills, .agents/skills) and _bmad/ (needs network)
+bmad-install: ## Reinstall pinned BMad skills and _bmad/ (needs network)
 	scripts/bmad-install.sh
 
-generate: venv ## Generate 3 days of usage for 500 subscribers (seed 42) into data/usage/
+generate: venv ## Generate three days of sample usage (seed 42)
 	$(PY) -m generator --seed 42 --days 3
 
-serve: venv generate ## Run the product's web view on http://127.0.0.1:8000/
+serve: venv generate ## Run the product web view on http://127.0.0.1:8000/
 	$(PY) -m product.web --port 8000 --data data/usage
 
-##@ Local GitLab (optional; Docker Desktop with >= 8 GB RAM)
-
-gitlab-up: ## Start GitLab CE + runner (local-gitlab/), wait until ready (first boot 3-10 min)
-	local-gitlab/up.sh
-
-gitlab-down: ## Stop local GitLab (keeps data; local-gitlab/down.sh --purge deletes it)
-	local-gitlab/down.sh
-
-gitlab-token: ## Create a root API token, write .adlc/local-gitlab.env
-	local-gitlab/token.sh
-
-runner-register: ## Register the docker-executor runner (image adlc-ci:local)
-	local-gitlab/register-runner.sh
-
-ci-image: ## Build the CI image adlc-ci:local from ci/Dockerfile
+ci-image: ## Build the Actions image locally (ADLC_IMAGE overrides the tag)
 	ci/build-image.sh
-
-gitlab-project: venv ## Create root/nimbus-factory (ADLC_PROJECT_NAME=...), push this checkout (REF=HEAD), then project-setup
-	FORCE=$(FORCE) local-gitlab/project.sh . $(or $(REF),HEAD)
-	@$(FACTORY) project-setup --ci-gitlab-url http://gitlab:8929 $(if $(FORCE),--force)
 
 ##@ Lab 01: Intake
 
-intake: venv ## Interview with Mary (bmad-agent-analyst): intake/intent.md + interview.md
+intake: venv ## Interview with Mary: writes intake/intent.md and interview.md
 	@$(FACTORY) intake
 
-intent-lint: venv ## Check intake/intent.md: sections, concrete values, no TODO
+intent-lint: venv ## Check intake/intent.md
 	@$(FACTORY) intent-lint
 
-ticket: venv ## Create the GitLab issue from intake/intent.md with label adlc::draft
+ticket: venv ## Create a GitHub issue from intent.md with label adlc::draft
 	@$(FACTORY) ticket
 
-ready: venv ## The requester signs the issue (ISSUE=<iid>): adlc::draft -> adlc::ready
+ready: venv ## Sign an issue (ISSUE=<number>): adlc::draft -> adlc::ready
 	@$(FACTORY) ready --issue $(ISSUE)
 
 tickets: venv ## List issues by adlc:: label
 	@$(FACTORY) tickets
 
-##@ Lab 02: Pipeline
+##@ Lab 02: GitHub Actions
 
-ci-lint: venv ## Validate .gitlab-ci.yml with the GitLab CI lint API
-	@$(FACTORY) ci-lint
+actions-lint: venv ## Parse every workflow under .github/workflows/
+	@$(FACTORY) actions-lint
 
-trigger: venv ## Run the pickup pipeline now for one issue (ISSUE=<iid>)
+trigger: venv ## Dispatch pickup for one ready issue (ISSUE=<number>)
 	@$(FACTORY) trigger --issue $(ISSUE)
 
-pipeline: venv ## Status of the latest pipeline ([ISSUE=<iid>])
-	@$(FACTORY) pipeline $(issue_arg)
+runs: venv ## Show the latest Actions run ([ISSUE=<number>])
+	@$(FACTORY) runs $(issue_arg)
 
-schedule: venv ## Create the pickup pipeline schedule (every 10 minutes)
-	@$(FACTORY) schedule
+project-setup: venv ## Create labels, default-branch protection, and Actions variables
+	@$(FACTORY) project-setup $(if $(FORCE),--force)
 
-project-setup: venv ## Labels, protected branches (main, adlc/*), Developer factory token, variables (FORCE=1 overwrites), schedule
-	@$(FACTORY) project-setup $(if $(CI_GITLAB_URL),--ci-gitlab-url $(CI_GITLAB_URL)) $(if $(FORCE),--force)
+##@ Labs 03-06: local stage debugging
 
-##@ Labs 03-06: one stage locally (the code CI runs; for debugging)
-
-stage: venv ## Run one stage (STAGE=pickup|specs|plan|review|build|test|evidence|mr ISSUE=<iid>)
+stage: venv ## Run STAGE=pickup|specs|plan|review|build|test|evidence|pr for ISSUE=<number>
 	@$(FACTORY) stage $(STAGE) $(issue_arg)
 
-specs-lint: venv ## Lab 03: check adlc/<iid>/specs.md in this checkout (ISSUE=<iid>), as the specs job does
+specs-lint: venv ## Check adlc/<number>/specs.md (ISSUE=<number>)
 	@$(FACTORY) specs-lint $(issue_arg)
 
 ##@ Lab 06: Measure
 
-metrics: venv ## reports/metrics.md: lead times, stage pass/fail, revise loops, blocked reasons, cost
+metrics: venv ## Write reports/metrics.md
 	@$(FACTORY) metrics
 
-failures: venv ## reports/failures.md: failed stage runs and rejections to classify
+failures: venv ## Write reports/failures.md
 	@$(FACTORY) failures

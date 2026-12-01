@@ -1,0 +1,65 @@
+name: ADLC stages
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: GitHub issue number
+        required: true
+        type: string
+      branch:
+        description: Factory branch
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: adlc-${{ inputs.issue }}
+  cancel-in-progress: false
+
+jobs:
+  stages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt -r requirements-evidence.txt
+      - run: python -m pip install "uv==0.13.10"
+      - run: npm install --global "@anthropic-ai/claude-code@2.1.332"
+      - run: python -m playwright install --with-deps chromium
+      - name: Run stage chain
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ADLC_ISSUE: ${{ inputs.issue }}
+          ADLC_AGENT: ${{ vars.ADLC_AGENT || 'replay' }}
+          ADLC_IMAGE: ${{ vars.ADLC_IMAGE }}
+          ADLC_MODEL: ${{ vars.ADLC_MODEL }}
+          ADLC_MODEL_FAST: ${{ vars.ADLC_MODEL_FAST }}
+          ADLC_MODEL_ESCALATE: ${{ vars.ADLC_MODEL_ESCALATE }}
+          ADLC_MODEL_REVIEW: ${{ vars.ADLC_MODEL_REVIEW }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          for stage in specs plan review build test evidence pr; do
+            python -m factory stage "$stage" --issue '${{ inputs.issue }}'
+          done
+      - name: Upload factory evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adlc-${{ inputs.issue }}-${{ github.run_id }}
+          if-no-files-found: warn
+          path: |
+            adlc/${{ inputs.issue }}/
+            reports/

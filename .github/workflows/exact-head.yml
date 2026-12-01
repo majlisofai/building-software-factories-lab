@@ -1,0 +1,52 @@
+name: ADLC exact head
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: GitHub issue number
+        required: true
+        type: string
+      expected_sha:
+        description: Exact pull request head to verify
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adlc-head-${{ inputs.issue }}
+  cancel-in-progress: true
+
+jobs:
+  exact-head:
+    name: ADLC exact head
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Verify dispatched head
+        env:
+          DISPATCH_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: test "$DISPATCH_SHA" = "$EXPECTED_SHA"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
+          fetch-depth: 0
+      - name: Restore trusted factory policy
+        run: git checkout origin/main -- factory adlc.toml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Verify exact head and gates
+        run: python -m factory head-check --issue '${{ inputs.issue }}' --expected '${{ inputs.expected_sha }}'
+      - name: Upload JUnit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exact-head-${{ inputs.issue }}-${{ inputs.expected_sha }}
+          if-no-files-found: warn
+          path: reports/junit/

@@ -1,12 +1,12 @@
 # AGENTS.md: context pack for coding agents
 
-This repository is a **software factory on GitLab CI** and the product it builds: the Nimbus Mobile
-**usage-rating service** in `product/` (greenfield: it starts empty except the web skeleton). Work
-arrives as a GitLab issue whose description is the requester's signed `intent.md`. The pipeline
-writes every artefact for issue `<iid>` under `adlc/<iid>/` on the branch `adlc/<iid>-<slug>`:
+This repository is a **software factory on GitHub Actions** and the product it builds: the Nimbus
+Mobile **usage-rating service** in `product/` (greenfield: it starts empty except the web skeleton).
+Work arrives as a GitHub issue whose body is the requester's signed `intent.md`. The factory writes
+every artefact for issue `<number>` under `adlc/<number>/` on `adlc/<number>-<slug>`:
 `intent.md`, `specs.md` (requirements `R1…` and stories), `architecture.md`, `plans/<story>.md`,
-`review.md`, then gate and test reports, screenshots, and the merge request. Read the artefacts
-your job's prompt names; they are the spec.
+`review.md`, gate and test reports, screenshots, and the pull request. Read the artefacts your
+job's prompt names; they are the spec.
 
 BMad skills are installed in `.claude/skills/` and `.agents/skills/`; BMad's own planning files
 live in `_bmad-output/`. Use the skill your prompt names.
@@ -39,15 +39,15 @@ python -m product.web --port 8000 --data data/usage   # the web view (evidence j
 - Do not put keys, tokens, or passwords in code, tests, or config; nothing secret is needed.
 - Do not add dependencies or network calls to the product.
 - Do not push, and do not change git configuration; the factory pushes.
-- Do not edit the issue's signed `adlc/<iid>/intent.md`.
+- Do not edit the issue's signed `adlc/<number>/intent.md`.
 
 ## Forbidden paths
 
-The test job's gate `policy-forbidden-paths` fails the pipeline when a branch changes:
+The test stage's `policy-forbidden-paths` gate fails when an issue branch changes:
 
 - `tests/acceptance/**` after the specs job wrote it
 - `tests/holdout/**`, `tests/factory/**`
-- `.gitlab-ci.yml`, `ci/**`, `factory/**`, `prompts/**`, `adlc.toml`, `Makefile`
+- `.github/workflows/**`, `ci/**`, `factory/**`, `prompts/**`, `adlc.toml`, `Makefile`
 - `.claude/**`, `.agents/**`
 
 ## Definition of done

@@ -1,10 +1,10 @@
 # Factory configuration. Protected: builds may not change this file (gate policy-forbidden-paths).
-# CI/CD variables override the values marked "env:".
+# Environment variables override values marked "env:".
 
 [project]
 key = "NIM"                          # scenario prefix used in titles
 brief = "briefs/nimbus-rating.md"    # where the intake interview starts
-default_branch = "main"              # env: CI_DEFAULT_BRANCH
+default_branch = "main"              # env: ADLC_DEFAULT_BRANCH
 
 [agent]
 # Mode is env: ADLC_AGENT = "claude" | "replay". Unset: "claude" when OPENROUTER_API_KEY is set,
@@ -50,7 +50,7 @@ diff_exclude = ["adlc/**", "_bmad-output/**"]
 # Never changed by the factory's agents on an issue branch (compared with the default branch).
 protected = [
   "tests/holdout/**",
-  ".gitlab-ci.yml",
+  ".github/workflows/**",
   "ci/**",
   "factory/**",
   "prompts/**",
@@ -64,9 +64,9 @@ protected = [
 protected_after_specs = ["tests/acceptance/**"]
 
 [ci]
-# The CI image the jobs run in (env/CI variable: ADLC_IMAGE). project-setup stores it as ADLC_IMAGE;
-# a class sets its registry image here or in the environment.
-image = "adlc-ci:local"
+# The optional prebuilt Actions image (env: ADLC_IMAGE). The image workflow publishes immutable
+# commit tags to GHCR; set this to your repository owner's package when jobs use the container.
+image = "ghcr.io/your-org/adlc-ci:latest"
 
 [evidence]
 port = 8000

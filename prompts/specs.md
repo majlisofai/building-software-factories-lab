@@ -1,4 +1,4 @@
-Factory job: specs for GitLab issue #{{iid}} "{{title}}". Headless: no person is present. Do not ask
+Factory job: specs for GitHub issue #{{iid}} "{{title}}". Headless: no person is present. Do not ask
 questions; record each gap as an `Open question:` line and each choice you make as an `Assumption:` line.
 
 The requester's signed intent is `{{dir}}/intent.md`. Read it in full: it is the only source.

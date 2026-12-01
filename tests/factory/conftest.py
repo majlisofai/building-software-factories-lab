@@ -1,4 +1,4 @@
-"""Factory tests: a throw-away git copy of this repo and the fake GitLab API (no network, no agent)."""
+"""Factory tests: a throw-away git copy and the offline GitHub API (no network or agent)."""
 
 import shutil
 import subprocess
@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from factory import config, fakegitlab, stages
-from factory.gitlab import GitLab
+from factory import config, fakegithub, stages
+from factory.github import GitHub
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -32,31 +32,31 @@ def make_copy(dest: Path) -> Path:
 
 
 class Factory:
-    """A repo copy wired to a fake GitLab: cfg, client, store."""
+    """A repository copy wired to the GitHub fake: config, client, and store."""
 
     def __init__(self, root: Path, **env: str):
         self.root = root
-        self.store = fakegitlab.Store(repo=root)
-        self.url, self.server = fakegitlab.serve(self.store)
-        self.env = {"ADLC_GITLAB_URL": self.url, "ADLC_GITLAB_TOKEN": fakegitlab.TOKEN,
-                    "ADLC_PROJECT": str(fakegitlab.PROJECT_ID), "ADLC_AGENT": "replay", **env}
+        self.store = fakegithub.Store(repo=root)
+        self.url, self.server = fakegithub.serve(self.store)
+        self.env = {"GITHUB_API_URL": self.url, "GITHUB_TOKEN": fakegithub.TOKEN,
+                    "GITHUB_REPOSITORY": fakegithub.REPOSITORY, "ADLC_AGENT": "replay", **env}
         self.cfg = config.load(root, env=self.env)
-        self.gl = GitLab(self.url, fakegitlab.TOKEN, str(fakegitlab.PROJECT_ID))
+        self.gh = GitHub(self.url, fakegithub.TOKEN, fakegithub.REPOSITORY)
 
     def with_env(self, **env: str) -> config.Config:
         return config.load(self.root, env={**self.env, **env})
 
     def ticket(self) -> dict:
         intent = (REPO / "recordings/NIM-1/intake/intent.md").read_text()
-        self.gl.ensure_labels({n: c for n, c in config.LABELS.values()})
-        return self.gl.create_issue("Nimbus Mobile usage-rating service", intent, [config.label("ready")])
+        self.gh.ensure_labels({name: color for name, color in config.LABELS.values()})
+        return self.gh.create_issue("Nimbus Mobile usage-rating service", intent, [config.label("ready")])
 
     def job(self, iid: int, branch: str, cfg: config.Config | None = None) -> stages.Job:
         cfg = cfg or self.cfg
         if subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.root, capture_output=True,
                           text=True).stdout.strip() != branch:
             _git(self.root, "checkout", "-q", branch)
-        return stages.Job(cfg, self.gl, iid, self.gl.issue(iid), branch, None)
+        return stages.Job(cfg, self.gh, iid, self.gh.issue(iid), branch, None)
 
     def close(self) -> None:
         self.server.shutdown()
@@ -74,11 +74,11 @@ def reviewed(tmp_path_factory):
     """One issue taken through pickup, specs, plan, review (replay); shared, read-only."""
     f = Factory(make_copy(tmp_path_factory.mktemp("reviewed")))
     issue = f.ticket()
-    started = stages.pickup(f.cfg, f.gl, None, start_pipeline=False)
-    job = f.job(issue["iid"], started["branch"])
+    started = stages.pickup(f.cfg, f.gh, None, start_workflow=False)
+    job = f.job(issue["number"], started["branch"])
     for name in ("specs", "plan", "review"):
         stages.RUNNERS[name](job)
     f.reviewed_sha = _git(f.root, "rev-parse", "HEAD").strip()
-    f.iid, f.branch = issue["iid"], started["branch"]
+    f.iid, f.branch = issue["number"], started["branch"]
     yield f
     f.close()

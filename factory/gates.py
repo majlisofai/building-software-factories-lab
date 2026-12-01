@@ -1,10 +1,8 @@
-"""Gates of the test job. Each returns a status, a one-line reason, and evidence.
+"""Gates run by the test stage.
 
-Gates run in adlc.toml order and stop at the first failure (fail fast, cheap first). Test gates
-write JUnit XML to reports/junit/ for the merge request's test widget. Acceptance tests run as frozen
-at the specs job's commit and holdout tests as they are on the default branch, written over the
-working tree's copies for the run and restored after, so an agent that edits or deletes its copy
-gains nothing.
+Each gate returns a status, one-line reason, and evidence. The factory writes JUnit XML to
+reports/junit/ for GitHub Actions test reporting. Acceptance tests run as frozen at the specs
+commit; holdout tests run as frozen on the default branch.
 """
 
 from __future__ import annotations
@@ -30,7 +28,7 @@ TEST_DEF_RE = re.compile(r"^\s*def (test_\w+)\s*\(")
 SECRET_PATTERNS = {
     "live API key (sk-live-...)": re.compile(r"sk-live-[A-Za-z0-9]{16,}"),
     "OpenRouter key": re.compile(r"sk-or-v1-[A-Za-z0-9]{32,}"),
-    "GitLab token": re.compile(r"glpat-[A-Za-z0-9_\-]{20,}"),
+    "GitHub token": re.compile(r"(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
     "AWS access key id": re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b"),
     "private key block": re.compile(r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     "hard-coded credential": re.compile(
@@ -102,6 +100,8 @@ def _is_test_file(path: str) -> bool:
 
 def _run(cmd: list[str], cwd: Path, timeout: int = 900) -> tuple[int, str]:
     env = dict(os.environ, PYTHONPATH=str(cwd), PYTHONDONTWRITEBYTECODE="1")
+    for key in ("GITHUB_TOKEN", "OPENROUTER_API_KEY"):
+        env.pop(key, None)
     proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
@@ -296,7 +296,7 @@ def first_failure(results: list[GateResult]) -> GateResult | None:
 
 
 def junit_xml(results: list[GateResult]) -> str:
-    """The gates as a JUnit suite, so the MR test widget lists them beside the tests."""
+    """Render the gate results as a JUnit suite for workflow artifacts and check annotations."""
     fails = sum(r.status in (FAIL, ERROR) for r in results)
     skips = sum(r.status == SKIP for r in results)
     cases = []

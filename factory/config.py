@@ -1,4 +1,4 @@
-"""Factory configuration: adlc.toml plus environment (CI/CD variables win)."""
+"""Factory configuration: adlc.toml plus environment (environment variables win)."""
 
 from __future__ import annotations
 
@@ -47,9 +47,9 @@ class Config:
     scenario: str
     candidate: str
     candidate_story: str
-    gitlab_url: str
-    gitlab_token: str
-    project: str
+    github_api_url: str
+    github_token: str
+    repository: str
     offline: bool
     env: dict[str, str] = field(default_factory=dict)
 
@@ -67,7 +67,7 @@ class Config:
 
     @property
     def state_dir(self) -> Path:
-        """Local, untracked factory state (offline GitLab store, intake work)."""
+        """Local, untracked factory state (offline GitHub store and intake work)."""
         return self.root / ".adlc"
 
     def model(self, stage: str) -> str:
@@ -80,21 +80,11 @@ class Config:
         return (self.env.get(f"ADLC_AGENT_{stage.upper()}") if stage else None) or self.agent_mode
 
 
-def _env_file(root: Path) -> dict[str, str]:
-    """.adlc/local-gitlab.env (written by make gitlab-token / gitlab-project), KEY=VALUE lines."""
-    path = root / ".adlc" / "local-gitlab.env"
-    out: dict[str, str] = {}
-    if path.exists():
-        for line in path.read_text().splitlines():
-            if "=" in line and not line.lstrip().startswith("#"):
-                k, _, v = line.partition("=")
-                out[k.strip()] = v.strip().strip('"')
-    return out
 
 
 def load(root: Path | None = None, env: dict[str, str] | None = None) -> Config:
     root = (root or Path(os.environ.get("ADLC_ROOT", Path.cwd()))).resolve()
-    env = {**_env_file(root), **(dict(os.environ) if env is None else env)}
+    env = dict(os.environ) if env is None else env
     with (root / "adlc.toml").open("rb") as fh:
         raw = tomllib.load(fh)
     project, agent, models = raw.get("project", {}), raw.get("agent", {}), raw.get("models", {})
@@ -108,7 +98,7 @@ def load(root: Path | None = None, env: dict[str, str] | None = None) -> Config:
         root=root,
         key=project.get("key", "NIM"),
         brief=project.get("brief", "briefs/nimbus-rating.md"),
-        default_branch=env.get("CI_DEFAULT_BRANCH") or project.get("default_branch", "main"),
+        default_branch=env.get("ADLC_DEFAULT_BRANCH") or project.get("default_branch", "main"),
         agent_mode=mode,
         agent_command=agent.get("command", "claude -p"),
         allowed_tools=tuple(agent.get("allowed_tools", ())),
@@ -128,9 +118,9 @@ def load(root: Path | None = None, env: dict[str, str] | None = None) -> Config:
         scenario=replay.get("scenario", "NIM-1"),
         candidate=env.get("ADLC_REPLAY_CANDIDATE") or replay.get("candidate", "good"),
         candidate_story=env.get("ADLC_REPLAY_STORY") or replay.get("candidate_story", "1.1"),
-        gitlab_url=env.get("ADLC_GITLAB_URL") or env.get("CI_SERVER_URL", ""),
-        gitlab_token=env.get("ADLC_GITLAB_TOKEN", ""),
-        project=env.get("ADLC_PROJECT") or env.get("CI_PROJECT_ID", ""),
+        github_api_url=env.get("GITHUB_API_URL", "https://api.github.com"),
+        github_token=env.get("GITHUB_TOKEN", ""),
+        repository=env.get("GITHUB_REPOSITORY", ""),
         offline=env.get("ADLC_OFFLINE", "") not in ("", "0", "false"),
         env=env,
     )

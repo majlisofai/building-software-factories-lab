@@ -1,4 +1,4 @@
-"""JUnit XML summaries for the test stage, the issue comment, and the merge request."""
+"""JUnit XML summaries for the test stage, issue comment, and pull request."""
 
 from __future__ import annotations
 

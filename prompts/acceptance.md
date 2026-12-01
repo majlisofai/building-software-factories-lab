@@ -1,4 +1,4 @@
-Factory job: acceptance tests for GitLab issue #{{iid}}, written before any code exists. Headless:
+Factory job: acceptance tests for GitHub issue #{{iid}}, written before any code exists. Headless:
 do not ask questions.
 
 Read `{{dir}}/specs.md` in full: each story's `verify` line, the requirements it covers, and the

@@ -1,10 +1,9 @@
 # syntax=docker/dockerfile:1
-# CI image for the software factory's GitLab jobs (runner docker executor image `adlc-ci:local`).
-# Build from the repo root: ci/build-image.sh  (the context must contain requirements.txt).
+# CI image for GitHub Actions and GHCR (`ghcr.io/<owner>/adlc-ci:<sha>`).
+# Build from the repository root with ci/build-image.sh.
 #
-# Jobs run as root: GitLab's helper clones /builds as root, and the factory runs Claude Code with
-# --permission-mode acceptEdits + --allowedTools (bypassPermissions is refused as root, and is not used).
-# A non-root `adlc` user (uid 1000) exists for jobs that prefer it: `runuser -u adlc -- <cmd>`.
+# The image includes a non-root `adlc` user, while hosted runners may invoke it as root. Claude Code
+# uses acceptEdits with an explicit tool allow-list; bypassPermissions is not used.
 FROM python:3.12-slim-bookworm
 
 ARG NODE_MAJOR=22
@@ -59,9 +58,9 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/* /tmp/requirements.txt; \
     uv --version
 
-# Optional non-root user; /builds checkouts are root-owned, so trust them for git.
+# Optional non-root user; trust mounted Actions workspaces for git.
 RUN useradd --create-home --uid 1000 --shell /bin/bash adlc \
     && git config --system --add safe.directory '*'
 
-WORKDIR /builds
+WORKDIR /workspace
 CMD ["bash"]

@@ -1,4 +1,4 @@
-Factory job: architecture for GitLab issue #{{iid}} "{{title}}". Headless: no person is present.
+Factory job: architecture for GitHub issue #{{iid}} "{{title}}". Headless: no person is present.
 Do not ask questions; pick the option you would recommend and record the alternatives.
 
 Read `{{dir}}/specs.md`, `{{dir}}/intent.md`, and the acceptance tests in `tests/acceptance/` in full.

@@ -1,6 +1,6 @@
 """Evidence: start the product's web view and take Playwright screenshots of its pages.
 
-The approver sees the product working in the merge request without running it.
+The approver sees the product working in the pull request without running it.
 """
 
 from __future__ import annotations

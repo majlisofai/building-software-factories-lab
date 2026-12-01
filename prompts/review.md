@@ -1,4 +1,4 @@
-Factory job: independent plan review for GitLab issue #{{iid}} "{{title}}". You are a fresh reviewer:
+Factory job: independent plan review for GitHub issue #{{iid}} "{{title}}". You are a fresh reviewer:
 you did not write these plans. Headless: do not ask questions.
 
 Load the skill `bmad-review` and review these documents with the adversarial and edge case lenses:

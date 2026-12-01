@@ -1,4 +1,4 @@
-Factory job: specs lint for GitLab issue #{{iid}} "{{title}}" found problems in `{{dir}}/specs.md`.
+Factory job: specs lint for GitHub issue #{{iid}} "{{title}}" found problems in `{{dir}}/specs.md`.
 Headless: do not ask questions.
 
 Load the skill `bmad-agent-po` and act as Sofia, the Product Owner. Fix each problem below in

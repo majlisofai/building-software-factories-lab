@@ -1,7 +1,7 @@
-"""Factory metrics and failure classes from the stage ledgers and the GitLab API.
+"""Factory metrics and failure classes from stage ledgers and the GitHub API.
 
-Lead times come from GitLab (issue created, MR created, MR merged); stage outcomes, revise loops,
-blocked reasons, and cost come from each issue's adlc/<iid>/ledger.jsonl.
+Lead times come from GitHub issue and pull-request timestamps; stage outcomes, revise loops,
+blocked reasons, and cost come from each issue's adlc/<number>/ledger.jsonl.
 """
 
 from __future__ import annotations
@@ -31,32 +31,34 @@ def _fmt_h(h: float | None) -> str:
     return f"{h * 60:.0f} min" if h < 1 else f"{h:.1f} h"
 
 
-def compute(issues: list[dict], mrs: dict[int, dict], ledgers: dict[int, list[dict]]) -> dict[str, Any]:
+def compute(issues: list[dict], prs: dict[int, dict], ledgers: dict[int, list[dict]]) -> dict[str, Any]:
     stage_counts: dict[str, Counter] = defaultdict(Counter)
     cost_by_stage: dict[str, float] = defaultdict(float)
-    loops, blocked, lead = [], [], {"issue_to_mr": [], "mr_to_merge": [], "issue_to_merge": []}
+    loops, blocked = [], []
+    lead = {"issue_to_pr": [], "pr_to_merge": [], "issue_to_merge": []}
     for issue in issues:
-        iid = issue["iid"]
-        for r in ledgers.get(iid, []):
-            stage_counts[r["stage"]][r["verdict"]] += 1
-            cost_by_stage[r["stage"]] += r.get("cost_usd") or 0.0
-            if r["stage"] == "review" and r["verdict"] == "pass":
-                loops.append(r.get("loops", 0))
-            if r["verdict"] in ("fail", "blocked"):
-                blocked.append({"issue": iid, "stage": r["stage"], "story": r.get("story"),
-                                "verdict": r["verdict"], "reason": r.get("reason", "")})
-        mr = mrs.get(iid)
-        if mr:
-            lead["issue_to_mr"].append(_hours(issue["created_at"], mr["created_at"]))
-            if mr.get("merged_at"):
-                lead["mr_to_merge"].append(_hours(mr["created_at"], mr["merged_at"]))
-                lead["issue_to_merge"].append(_hours(issue["created_at"], mr["merged_at"]))
+        number = issue["number"]
+        for record in ledgers.get(number, []):
+            stage_counts[record["stage"]][record["verdict"]] += 1
+            cost_by_stage[record["stage"]] += record.get("cost_usd") or 0.0
+            if record["stage"] == "review" and record["verdict"] == "pass":
+                loops.append(record.get("loops", 0))
+            if record["verdict"] in ("fail", "blocked"):
+                blocked.append({"issue": number, "stage": record["stage"],
+                                "story": record.get("story"), "verdict": record["verdict"],
+                                "reason": record.get("reason", "")})
+        pull = prs.get(number)
+        if pull:
+            lead["issue_to_pr"].append(_hours(issue["created_at"], pull["created_at"]))
+            if pull.get("merged_at"):
+                lead["pr_to_merge"].append(_hours(pull["created_at"], pull["merged_at"]))
+                lead["issue_to_merge"].append(_hours(issue["created_at"], pull["merged_at"]))
     states = Counter()
     for issue in issues:
         for name in ("ready", "in-progress", "blocked", "in-review", "done", "rejected"):
             if label(name) in issue.get("labels", []):
                 states[name] += 1
-    merged = sum(1 for m in mrs.values() if m.get("merged_at"))
+    merged = sum(1 for pull in prs.values() if pull.get("merged_at"))
     total_cost = sum(cost_by_stage.values())
     return {
         "issues": len(issues),
@@ -73,7 +75,7 @@ def compute(issues: list[dict], mrs: dict[int, dict], ledgers: dict[int, list[di
     }
 
 
-ORDER = ("pickup", "specs", "plan", "review", "build", "test", "evidence", "mr")
+ORDER = ("pickup", "specs", "plan", "review", "build", "test", "evidence", "pr")
 
 
 def render(m: dict[str, Any]) -> str:
@@ -82,9 +84,9 @@ def render(m: dict[str, Any]) -> str:
         "# Factory metrics", "",
         "| Metric | Value | Definition |", "|---|---|---|",
         f"| Issues | {m['issues']} | issues with an adlc:: label |",
-        f"| Merged | {m['merged']} | merge requests merged by the approver |",
-        f"| Lead time issue → MR | {_fmt_h(lm['issue_to_mr'])} | median, issue created to MR opened |",
-        f"| Lead time MR → merge | {_fmt_h(lm['mr_to_merge'])} | median, MR opened to merged (approver time) |",
+        f"| Merged | {m['merged']} | pull requests merged by the approver |",
+        f"| Lead time issue → PR | {_fmt_h(lm['issue_to_pr'])} | median, issue created to PR opened |",
+        f"| Lead time PR → merge | {_fmt_h(lm['pr_to_merge'])} | median, PR opened to merged (approver time) |",
         f"| Lead time issue → merge | {_fmt_h(lm['issue_to_merge'])} | median |",
         f"| Revise loops | {m['revise_loops']['total']} in {m['revise_loops']['reviews']} reviews "
         f"(max {m['revise_loops']['max']}) | plan re-runs asked by the reviewer |",
@@ -117,7 +119,7 @@ def render_failures(m: dict[str, Any], rejections: list[dict]) -> str:
     ]
     lines += [f"| #{b['issue']} | {b['stage']} | {b['story'] or ''} | {b['verdict']} | "
               f"{b['reason'][:100].replace('|', '/')} | ? |" for b in m["blocked"]]
-    lines += [f"| #{r['issue']} | approver |{' !' + str(r['mr']) if r.get('mr') else ''} | rejected | "
+    lines += [f"| #{r['issue']} | approver |{' #' + str(r['pr']) if r.get('pr') else ''} | rejected | "
               f"{r['reason'][:100].replace('|', '/')} | ? |"
               for r in rejections]
     if not m["blocked"] and not rejections:

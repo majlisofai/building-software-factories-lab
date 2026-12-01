@@ -1,6 +1,7 @@
 """Test gates run the frozen tests at their own paths, so tests that use the repo layout work."""
 
 import subprocess
+import sys
 from pathlib import Path
 
 from factory import config, gates
@@ -34,3 +35,15 @@ def test_acceptance_runs_the_frozen_copy_in_the_tree_and_restores_the_branch_cop
     assert test.read_text().startswith("def test_weakened")
     (tmp_path / "data/usage/x.txt").write_text("broken")
     assert gates.acceptance(ctx).status == gates.FAIL  # the frozen test ran, not the weakened copy
+
+
+def test_gate_subprocesses_do_not_receive_factory_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "github-secret")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-secret")
+    code, output = gates._run([
+        sys.executable,
+        "-c",
+        "import os; print(os.getenv('GITHUB_TOKEN'), os.getenv('OPENROUTER_API_KEY'))",
+    ], tmp_path)
+    assert code == 0
+    assert output == "None None"

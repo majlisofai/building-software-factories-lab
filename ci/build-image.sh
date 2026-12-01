@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the factory CI image (default tag adlc-ci:local) from the repo root.
-# usage: ci/build-image.sh [extra docker build args...]   e.g. --no-cache
+# Build the factory Actions image locally (default tag adlc-ci:local).
+# usage: ADLC_IMAGE=ghcr.io/owner/adlc-ci:dev ci/build-image.sh [docker build arguments]
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

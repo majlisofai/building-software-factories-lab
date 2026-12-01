@@ -1,1 +1,1 @@
-"""ADLC software factory: the library and CLI behind the GitLab CI jobs and make targets."""
+"""ADLC software factory library and CLI for GitHub Actions and local replay."""

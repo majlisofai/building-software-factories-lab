@@ -1,4 +1,4 @@
-"""Git helpers for stage jobs: branch, commit, push (with `ci.skip`), diffs."""
+"""Git helpers for stage jobs: branch, commit, push, and diffs."""
 
 from __future__ import annotations
 
@@ -54,8 +54,8 @@ def commit(cwd: Path, message: str, paths: list[str] | None = None) -> str | Non
 
 
 def push(cwd: Path, remote: str, branch: str) -> None:
-    """Push without starting a pipeline for the push (the factory starts pipelines itself)."""
-    git(cwd, "push", "-q", "-o", "ci.skip", remote, f"HEAD:refs/heads/{branch}")
+    """Push the stage commit; workflow advancement is explicit, never push-triggered."""
+    git(cwd, "push", "-q", remote, f"HEAD:refs/heads/{branch}")
 
 
 def changed_files(cwd: Path, base: str, head_ref: str = "HEAD") -> list[tuple[str, str]]:

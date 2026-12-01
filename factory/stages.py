@@ -1,9 +1,9 @@
-"""Pipeline stages. Each CI job calls one of these through `python -m factory stage <name>`.
+"""GitHub Actions stage runner for the ADLC software factory.
 
-Every stage reads the issue branch, does its work (an agent call, or the recorded run in replay
-mode), writes its artefact under adlc/<iid>/, appends a ledger record, commits and pushes (with
-`ci.skip`), and comments on the issue. A failing stage records why, labels the issue
-adlc::blocked, comments, and exits non-zero so the pipeline stops there.
+Every stage reads the issue branch, does its work (an agent call or replay), writes its artefacts
+under adlc/<issue>/, appends a ledger record, commits and pushes, and comments on the issue. A
+failing stage records why, labels the issue adlc::blocked, comments, and exits non-zero so later
+stages do not run.
 """
 
 from __future__ import annotations
@@ -21,10 +21,10 @@ from typing import Any
 
 from factory import agent, evidence, gates, junit, ledger, lint, replay, repo
 from factory.config import LABELS, Config, label
-from factory.gitlab import GitLab, GitLabError
+from factory.github import GitHub, GitHubError
 
 MARK = "<!-- adlc -->"
-STAGES = ("specs", "plan", "review", "build", "test", "evidence", "mr")
+STAGES = ("specs", "plan", "review", "build", "test", "evidence", "pr")
 TICKETS_PY = "_bmad/method/scripts/tickets.py"
 
 
@@ -35,7 +35,7 @@ class StageFailed(RuntimeError):
 @dataclass
 class Job:
     cfg: Config
-    gl: GitLab
+    gh: GitHub
     iid: int
     issue: dict
     branch: str
@@ -57,7 +57,7 @@ class Job:
         return self.root / self.rel(name)
 
     def link(self, name: str, text: str | None = None) -> str:
-        return f"[{text or name}]({self.gl.blob_url(self.branch, self.rel(name))})"
+        return f"[{text or name}]({self.gh.blob_url(self.branch, self.rel(name))})"
 
     @property
     def mode(self) -> str:
@@ -73,12 +73,14 @@ class Job:
 
 
 def job_links(cfg: Config) -> str:
-    url = cfg.env.get("CI_JOB_URL")
-    return f" · [job]({url})" if url else ""
+    server, repository, run = (cfg.env.get(name) for name in
+                               ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"))
+    url = f"{server}/{repository}/actions/runs/{run}" if server and repository and run else ""
+    return f" · [run]({url})" if url else ""
 
 
 def comment(job: Job, stage: str, icon: str, text: str) -> None:
-    job.gl.comment_issue(job.iid, f"{MARK}\n**{icon} ADLC · {stage}** — {text}{job_links(job.cfg)}")
+    job.gh.comment_issue(job.iid, f"{MARK}\n**{icon} ADLC · {stage}** — {text}{job_links(job.cfg)}")
 
 
 def record(job: Job, stage: str, verdict: str, started: float, **extra: Any) -> dict:
@@ -87,7 +89,7 @@ def record(job: Job, stage: str, verdict: str, started: float, **extra: Any) -> 
     rec = {"issue": job.iid, "stage": stage, "verdict": verdict, "agent": job.mode,
            "started_at": (ended - timedelta(seconds=seconds)).isoformat(timespec="seconds"),
            "ended_at": ended.isoformat(timespec="seconds"), "seconds": seconds,
-           "pipeline": job.cfg.env.get("CI_PIPELINE_ID"), "job": job.cfg.env.get("CI_JOB_ID"),
+           "run": job.cfg.env.get("GITHUB_RUN_ID"), "job": job.cfg.env.get("GITHUB_JOB"),
            "cost_usd": round(sum(job.costs), 6) if job.costs else (0.0 if job.replay else None),
            "models": sorted(set(job.models)), "turns": job.turns or None, **extra}
     if job.warnings:
@@ -108,7 +110,7 @@ def fail(job: Job, stage: str, reason: str, started: float, **extra: Any) -> Non
     record(job, stage, extra.pop("verdict", "fail"), started, reason=reason, **extra)
     save(job, f"adlc({stage}): #{job.iid} failed: {reason[:60]}")
     comment(job, stage, "❌", f"failed: {reason}")
-    job.gl.update_issue(job.iid, add=[label("blocked")], remove=[label("in-progress")])
+    job.gh.update_issue(job.iid, add=[label("blocked")], remove=[label("in-progress")])
     raise StageFailed(f"{stage}: {reason}")
 
 
@@ -191,53 +193,55 @@ def specs_commit(root: Path) -> str | None:
 # --- pickup and reconcile (on the default branch) ----------------------------------------------
 
 
-def reconcile(cfg: Config, gl: GitLab) -> list[str]:
-    """Close the loop after the approver: merged MR -> adlc::done, closed MR -> adlc::rejected."""
+def reconcile(cfg: Config, gh: GitHub) -> list[str]:
+    """Close the loop after the approver: merged PRs become done; closed PRs become rejected."""
     done = []
-    mrs = gl.merge_requests(state="all")
-    for issue in gl.issues(labels=label("in-review"), state="all"):
-        iid = issue["iid"]
-        mr = next((m for m in sorted(mrs, key=lambda m: m["iid"], reverse=True)
-                   if repo.iid_from_branch(m["source_branch"]) == iid), None)
-        if not mr or mr["state"] == "opened":
+    pulls = gh.pull_requests(state="all")
+    for issue in gh.issues(labels=label("in-review"), state="all"):
+        number = issue["number"]
+        pull = next((item for item in sorted(pulls, key=lambda item: item["number"], reverse=True)
+                     if repo.iid_from_branch(item["head_branch"]) == number), None)
+        if not pull or pull["state"] == "open":
             continue
-        if mr["state"] == "merged":
-            gl.update_issue(iid, add=[label("done")], remove=[label("in-review")],
-                            state_event="close" if issue["state"] == "opened" else None)
-            gl.comment_issue(iid, f"{MARK}\n**✅ ADLC · approved** — {mr['web_url']} merged at "
-                                  f"{mr.get('merged_at')}. Issue done.")
-            done.append(f"#{iid} done")
-        elif mr["state"] == "closed":
-            notes = [n for n in gl.mr_notes(mr["iid"]) if not n.get("system") and MARK not in n["body"]]
-            reason = notes[-1]["body"].strip() if notes else "no reason given on the merge request"
-            gl.update_issue(iid, add=[label("rejected")], remove=[label("in-review")])
-            gl.comment_issue(iid, f"{MARK}\n**🛑 ADLC · rejected** — {mr['web_url']} closed without merge. "
-                                  f"Reason: {reason}")
-            done.append(f"#{iid} rejected")
+        if pull["state"] == "merged":
+            gh.update_issue(number, add=[label("done")], remove=[label("in-review")],
+                            state="closed" if issue["state"] == "open" else None)
+            gh.comment_issue(number, f"{MARK}\n**✅ ADLC · approved** — {pull['html_url']} merged at "
+                                   f"{pull.get('merged_at')}. Issue done.")
+            done.append(f"#{number} done")
+        elif pull["state"] == "closed":
+            comments = [item for item in gh.pr_comments(pull["number"]) if MARK not in item["body"]]
+            reason = comments[-1]["body"].strip() if comments else "no reason given on the pull request"
+            gh.update_issue(number, add=[label("rejected")], remove=[label("in-review")])
+            gh.comment_issue(number, f"{MARK}\n**🛑 ADLC · rejected** — {pull['html_url']} closed "
+                                   f"without merge. Reason: {reason}")
+            done.append(f"#{number} rejected")
     return done
 
 
-def pickup(cfg: Config, gl: GitLab, remote: str | None, start_pipeline: bool = True,
-           iid: int | None = None) -> dict | None:
-    """Take the oldest adlc::ready issue (or `iid`), branch it, and start its stage pipeline."""
+def pickup(cfg: Config, gh: GitHub, remote: str | None, start_workflow: bool = True,
+           number: int | None = None) -> dict | None:
+    """Take the oldest ready issue (or one explicit number), branch it, and dispatch its stages."""
     started = time.monotonic()
-    for line in reconcile(cfg, gl):
+    for line in reconcile(cfg, gh):
         print(f"reconciled {line}")
-    gl.ensure_labels({name: color for name, color in LABELS.values()})
-    ready = gl.issues(labels=label("ready"))
-    if iid is not None:
-        ready = [i for i in ready if i["iid"] == iid]
+    gh.ensure_labels({name: color for name, color in LABELS.values()})
+    ready = gh.issues(labels=label("ready"))
+    if number is not None:
+        ready = [issue for issue in ready if issue["number"] == number]
     for issue in ready:
-        problems = lint.intent(issue.get("description") or "")
+        problems = lint.intent(issue.get("body") or "")
         if problems:
-            gl.update_issue(issue["iid"], add=[label("blocked")], remove=[label("ready"), label("draft")])
-            gl.comment_issue(issue["iid"], f"{MARK}\n**❌ ADLC · pickup** — intent.md does not lint; fix "
-                             "the issue description and label it adlc::ready again:\n\n"
-                             + "\n".join(f"- {p}" for p in problems))
-            print(f"#{issue['iid']}: intent does not lint ({len(problems)} problem(s)); labelled blocked")
+            gh.update_issue(issue["number"], add=[label("blocked")],
+                            remove=[label("ready"), label("draft")])
+            gh.comment_issue(issue["number"], f"{MARK}\n**❌ ADLC · pickup** — intent.md does not lint; "
+                             "fix the issue body and label it adlc::ready again:\n\n"
+                             + "\n".join(f"- {problem}" for problem in problems))
+            print(f"#{issue['number']}: intent does not lint ({len(problems)} problem(s)); labelled blocked")
             continue
-        return _start_issue(cfg, gl, issue, remote, start_pipeline, started)
-    print("no issue labelled " + label("ready") + (f" with iid {iid}" if iid else "") + ": nothing to do")
+        return _start_issue(cfg, gh, issue, remote, start_workflow, started)
+    suffix = f" with number {number}" if number else ""
+    print(f"no issue labelled {label('ready')}{suffix}: nothing to do")
     return None
 
 
@@ -247,36 +251,39 @@ def _branch_free(cfg: Config, remote: str | None, name: str) -> bool:
     return not repo.git(cfg.root, "branch", "--list", name).strip()
 
 
-def _start_issue(cfg: Config, gl: GitLab, issue: dict, remote: str | None, start_pipeline: bool,
+def _start_issue(cfg: Config, gh: GitHub, issue: dict, remote: str | None, start_workflow: bool,
                  started: float) -> dict:
-    iid = issue["iid"]
-    base = repo.issue_branch(iid, issue["title"])
-    branch, n = base, 2
+    number = issue["number"]
+    base = repo.issue_branch(number, issue["title"])
+    branch, retry = base, 2
     while not _branch_free(cfg, remote, branch):
-        branch, n = f"{base}-r{n}", n + 1
+        branch, retry = f"{base}-r{retry}", retry + 1
     previous = repo.current_branch(cfg.root)
     repo.git(cfg.root, "checkout", "-q", "-B", branch)
-    job = Job(cfg, gl, iid, issue, branch, remote)
+    job = Job(cfg, gh, number, issue, branch, remote)
     job.art("intent.md").parent.mkdir(parents=True, exist_ok=True)
-    job.art("intent.md").write_text(issue["description"].rstrip() + "\n", encoding="utf-8")
-    job.art("issue.json").write_text(json.dumps({k: issue.get(k) for k in
-                                                 ("iid", "title", "web_url", "created_at")}, indent=2) + "\n")
+    job.art("intent.md").write_text(issue["body"].rstrip() + "\n", encoding="utf-8")
+    job.art("issue.json").write_text(json.dumps({
+        key: issue.get(key) for key in ("number", "title", "html_url", "created_at")
+    }, indent=2) + "\n")
     record(job, "pickup", "pass", started, branch=branch, issue_created_at=issue.get("created_at"))
-    save(job, f"adlc(pickup): #{iid} intent from the issue")
-    gl.update_issue(iid, add=[label("in-progress")], remove=[label("ready"), label("blocked"), label("draft")])
-    pipeline, where = None, "no pipeline started (local run)"
-    if start_pipeline and remote:
+    save(job, f"adlc(pickup): #{number} intent from the issue")
+    gh.update_issue(number, add=[label("in-progress")],
+                    remove=[label("ready"), label("blocked"), label("draft")])
+    run, where = None, "no workflow dispatched (local run)"
+    if start_workflow and remote:
         try:
-            pipeline = gl.create_pipeline(branch, {"ADLC_ISSUE_IID": str(iid)})
-            where = f"pipeline {pipeline['web_url']}"
-        except GitLabError as exc:  # e.g. no stage jobs in .gitlab-ci.yml yet (labs 02-03)
-            where = f"no stage pipeline: GitLab refused it ({exc}); add the stage jobs to .gitlab-ci.yml"
+            run = gh.dispatch_workflow("stages.yml", branch,
+                                       {"issue": str(number), "branch": branch})
+            where = f"workflow run {run['html_url']}"
+        except GitHubError as exc:
+            fail(job, "pickup", f"stage workflow dispatch failed: {exc}", started)
     comment(job, "pickup", "🏭", f"picked up. Branch `{branch}`, {where}. Stages: "
             + " → ".join(STAGES) + f". Intent: {job.link('intent.md')}")
     if previous != branch and previous != "HEAD":
         repo.git(cfg.root, "checkout", "-q", previous)
-    print(f"picked up #{iid} on {branch}" + (f"; pipeline {pipeline['id']}" if pipeline else ""))
-    return {"iid": iid, "branch": branch, "pipeline": pipeline}
+    print(f"picked up #{number} on {branch}" + (f"; run {run['id']}" if run else ""))
+    return {"number": number, "branch": branch, "run": run}
 
 
 # --- stage jobs ---------------------------------------------------------------------------------
@@ -623,7 +630,7 @@ def test(job: Job) -> None:
         record(job, "test", "fail", started, gate=first.name, reason=first.reason,
                gates={r.name: r.status for r in results}, tests=summary)
         save(job, f"adlc(test): #{job.iid} gate {first.name} failed")
-        job.gl.update_issue(job.iid, add=[label("blocked")], remove=[label("in-progress")])
+        job.gh.update_issue(job.iid, add=[label("blocked")], remove=[label("in-progress")])
         raise StageFailed(f"test: gate {first.name} failed: {first.reason}")
     record(job, "test", "pass", started, gates={r.name: r.status for r in results}, tests=summary)
     save(job, f"adlc(test): #{job.iid} all gates passed")
@@ -683,52 +690,52 @@ def evidence_stage(job: Job) -> None:
     comment(job, "evidence", "✅", f"{len(shots)} scenario screenshots: {job.link('evidence.md')}")
 
 
-def mr(job: Job) -> None:
+def pr(job: Job) -> None:
     started = time.monotonic()
     try:
         if job.replay:
             write_prompt_preview(job, "code-review", base=default_branch_ref(job.cfg))
             replay.copy(job.cfg, "mr/code-review.md", job.art("code-review.md"))
         else:
-            call_agent(job, "mr", "code-review", base=default_branch_ref(job.cfg))
+            call_agent(job, "pr", "code-review", base=default_branch_ref(job.cfg))
     except (StageFailed, FileNotFoundError) as exc:
-        fail(job, "mr", f"code review: {exc}", started)
-    review_text = job.art("code-review.md").read_text(encoding="utf-8") if job.art("code-review.md").exists() \
-        else "No code review was written."
-    shots = []
-    evidence_rows = json.loads(job.art("evidence.json").read_text()) if job.art("evidence.json").exists() else []
-    for r in evidence_rows:
-        shots.append((r, job.gl.upload(job.art(r["file"]))["markdown"]))
-    description = mr_description(job, shots)
-    job.art("mr.md").write_text(description, encoding="utf-8")
-    # Commit before opening the MR: a push to a branch with an open MR makes GitLab record a skipped
-    # MR pipeline at the head, which would hide the test report of the check pipeline below.
-    record(job, "mr", "pass", started, source_branch=job.branch)
-    save(job, f"adlc(mr): #{job.iid} merge request description and code review")
+        fail(job, "pr", f"code review: {exc}", started)
+    review_text = (job.art("code-review.md").read_text(encoding="utf-8")
+                   if job.art("code-review.md").exists() else "No code review was written.")
+    evidence_rows = (json.loads(job.art("evidence.json").read_text())
+                     if job.art("evidence.json").exists() else [])
+    shots = [(row, f"![{row['scenario']}]({job.gh.blob_url(job.branch, job.rel(row['file']))}?raw=1)")
+             for row in evidence_rows]
+    body = pr_description(job, shots)
+    job.art("pr.md").write_text(body, encoding="utf-8")
+    record(job, "pr", "pass", started, head_branch=job.branch)
+    save(job, f"adlc(pr): #{job.iid} pull request description and code review")
     title = f"{job.issue['title']} (#{job.iid})"
-    existing = job.gl.find_mr(job.branch, state="opened")
-    labels = [label("in-review")]
-    if existing:
-        m = job.gl.update_mr(existing["iid"], description=description, title=title)
-    else:
-        m = job.gl.create_mr(job.branch, job.cfg.default_branch, title, description, labels)
-    job.gl.comment_mr(m["iid"], f"{MARK}\n### Code review (bmad-code-review, thorough, findings only)\n\n"
-                      + review_text)
     check = ""
-    if job.remote:
-        # The stage pipeline ran at the pickup commit; the MR widget shows the pipeline of the MR's head
-        # commit, so a short check pipeline re-runs the test job there (job mr-check, JUnit reports).
-        try:
-            p = job.gl.create_pipeline(job.branch, {"ADLC_ISSUE_IID": str(job.iid), "ADLC_MR_CHECK": "1"})
-            check = f" Test report on the merge request head: {p['web_url']}"
-        except GitLabError as exc:
-            check = f" (no head check pipeline: {exc})"
-    job.gl.update_issue(job.iid, add=[label("in-review")], remove=[label("in-progress")])
-    comment(job, "mr", "📬", f"merge request ready for the approver: {m['web_url']}.{check}")
-    print(f"merge request !{m['iid']}: {m['web_url']}")
+    try:
+        existing = job.gh.find_pr(job.branch, state="open")
+        if existing:
+            pull = job.gh.update_pr(existing["number"], body=body, title=title)
+        else:
+            pull = job.gh.create_pr(job.branch, job.cfg.default_branch, title, body)
+        job.gh.comment_pr(
+            pull["number"],
+            f"{MARK}\n### Code review (bmad-code-review, thorough, findings only)\n\n" + review_text,
+        )
+        if job.remote:
+            head = repo.head(job.root)
+            run = job.gh.dispatch_workflow("exact-head.yml", job.branch, {
+                "issue": str(job.iid), "expected_sha": head,
+            })
+            check = f" Exact-head check: {run['html_url']}."
+    except GitHubError as exc:
+        fail(job, "pr", f"GitHub operation failed: {exc}", started)
+    job.gh.update_issue(job.iid, add=[label("in-review")], remove=[label("in-progress")])
+    comment(job, "pr", "📬", f"pull request ready for the approver: {pull['html_url']}.{check}")
+    print(f"pull request #{pull['number']}: {pull['html_url']}")
 
 
-def mr_description(job: Job, shots: list[tuple[dict, str]]) -> str:
+def pr_description(job: Job, shots: list[tuple[dict, str]]) -> str:
     records = ledger.read(job.root, job.iid)
     links = " · ".join(job.link(n, n.removesuffix(".md")) for n in
                        ("intent.md", "specs.md", "architecture.md", "plan.md", "review.md", "gates.md",
@@ -753,7 +760,7 @@ def mr_description(job: Job, shots: list[tuple[dict, str]]) -> str:
         f"{MARK}",
         f"Closes #{job.iid}",
         "",
-        f"Built by the ADLC factory ({mode}). The approver merges or closes this merge request; "
+        f"Built by the ADLC factory ({mode}). The approver merges or closes this pull request; "
         "closing it with a comment records the reason on the issue.",
         "",
         f"**Artefacts:** {links}",
@@ -786,13 +793,13 @@ def default_branch_ref(cfg: Config) -> str:
 
 
 RUNNERS = {"specs": specs, "plan": plan, "review": review, "build": build, "test": test,
-           "evidence": evidence_stage, "mr": mr}
+           "evidence": evidence_stage, "pr": pr}
 
 
 def run(job: Job, name: str) -> None:
     job.stage = name
     if label("blocked") in job.issue.get("labels", []):
-        # a failed stage retried (GitLab "Retry"): the issue is in progress again
-        job.gl.update_issue(job.iid, add=[label("in-progress")], remove=[label("blocked")])
+        # A failed stage explicitly re-run through workflow_dispatch returns the issue to in-progress.
+        job.gh.update_issue(job.iid, add=[label("in-progress")], remove=[label("blocked")])
         job.issue["labels"] = [lb for lb in job.issue["labels"] if lb != label("blocked")] + [label("in-progress")]
     RUNNERS[name](job)
