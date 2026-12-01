@@ -6,7 +6,7 @@ becomes a GitLab issue, and a pipeline takes the issue from specs to a merge req
 approves. BMad agents (https://docs.bmad-method.org/) do each stage's work; the factory's gates,
 tests, and screenshots prove it.
 
-![Issue lifecycle labels from draft through ready, in progress, review, done, blocked, and rejected](assets/adlc-workflow.svg)
+![Issue lifecycle: draft, ready, in progress (specs to mr stages), in review and done, with blocked and rejected as exceptions that return to ready](assets/adlc-workflow.svg)
 
 People decide at exactly two points: the **requester** approves `intent.md` (`make ticket` opens the
 issue as `adlc::draft`; the requester reads it on GitLab and signs by adding the label `adlc::ready`)
