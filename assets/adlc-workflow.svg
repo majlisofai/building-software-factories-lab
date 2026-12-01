@@ -1,114 +1,166 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 650" role="img" aria-labelledby="title desc">
-  <title id="title">GitHub issue lifecycle labels</title>
-  <desc id="desc">The ADLC issue moves from draft to ready, in progress, in review and done. Blocked returns to ready after correction. A closed pull request becomes rejected.</desc>
-  <rect width="1200" height="650" fill="#FAFAFA"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" role="img" aria-labelledby="title desc">
+  <title id="title">Issue lifecycle labels</title>
+  <desc id="desc">An issue moves from draft to ready, in progress, in review and done. In progress runs the stages specs, plan, review, build, test, evidence and pr in order. An intent that fails lint or a stage that fails makes the issue blocked. A pull request closed without merge makes it rejected. Both return to ready after a fix.</desc>
+  <style>
+    text{font-family:'IBM Plex Sans',Arial,Helvetica,sans-serif}
+    .mono{font-family:'IBM Plex Mono',Menlo,Consolas,monospace;font-size:14px}
+    .k{font-family:'IBM Plex Sans Condensed','Arial Narrow',Arial,sans-serif;font-size:13px;font-weight:600;letter-spacing:.1em}
+    .h{font-size:20px;font-weight:600}
+    .b{font-size:16px}
+    .s{font-size:15px}
+    .sheet{fill:#F5F5F5;stroke:#D9D9D9}
+    .ink{fill:#111111}
+    .muted{fill:#5C5C5C}
+    .card{fill:#FFFFFF;stroke:#D9D9D9}
+    .rule{fill:none;stroke:#D9D9D9}
+    .flow{fill:none;stroke:#767676;stroke-width:2}
+    .tier{fill:none;stroke:#111111;stroke-width:6}
+    .band{fill:#FFF8EA;stroke:#E9BE74}
+    .chip{fill:#FFFFFF;stroke:#E9BE74}
+    .a-blk{fill:none;stroke:#CC338B;stroke-width:2}
+    .a-rej{fill:none;stroke:#DD2B0E;stroke-width:2}
+    .c-draft{fill:#868686}.c-ready{fill:#1F75CB}.c-prog{fill:#E9BE74}.c-rev{fill:#6699CC}
+    .c-done{fill:#108548}.c-blk{fill:#CC338B}.c-rej{fill:#DD2B0E}
+    .p-draft{fill:#EEEEEE}.t-draft{fill:#3D3D3D}
+    .p-ready{fill:#E8F2FC}.t-ready{fill:#174F88}
+    .p-prog{fill:#FFF4DF}.t-prog{fill:#704800}
+    .p-rev{fill:#EBF2FA}.t-rev{fill:#31587E}
+    .p-done{fill:#E5F5ED}.t-done{fill:#0A6235}
+    .p-blk{fill:#FBEAF5}.t-blk{fill:#892261}
+    .p-rej{fill:#FCEBE8}.t-rej{fill:#9A1D0C}
+    @media (prefers-color-scheme:dark){
+      .sheet{fill:#121212;stroke:#333333}
+      .ink{fill:#FFFFFF}
+      .muted{fill:#B3B3B3}
+      .card{fill:#1E1E1E;stroke:#333333}
+      .rule{stroke:#333333}
+      .flow{stroke:#8A8A8A}
+      .tier{stroke:#FFFFFF}
+      .band{fill:#2A2110;stroke:#7A5F2A}
+      .chip{fill:#1E1E1E;stroke:#7A5F2A}
+      .p-draft{fill:#333333}.t-draft{fill:#D6D6D6}
+      .p-ready{fill:#12304F}.t-ready{fill:#9CC8F5}
+      .p-prog{fill:#4A3408}.t-prog{fill:#F2CE8C}
+      .p-rev{fill:#1F3347}.t-rev{fill:#A9C8E8}
+      .p-done{fill:#0E3A24}.t-done{fill:#7FD3A6}
+      .p-blk{fill:#4A1634}.t-blk{fill:#F0A3D2}
+      .p-rej{fill:#4D150B}.t-rej{fill:#F7A396}
+    }
+  </style>
+  <rect class="sheet" x=".5" y=".5" width="1199" height="819" rx="12"/>
 
   <!-- Official The Majlis of AI symbol: https://majlisofai.com/favicon.svg -->
-  <g transform="translate(56 38) scale(.72)" fill="none">
-    <path d="M11.317 49.355 A27 27 0 1 1 52.683 49.355" stroke="#111111" stroke-width="6"/>
-    <path d="M18.977 42.927 A17 17 0 1 1 45.023 42.927" stroke="#111111" stroke-width="6"/>
-    <circle cx="32" cy="32" r="6" fill="#CC3A1C" stroke="none"/>
+  <g transform="translate(40 36) scale(.6875)">
+    <path class="tier" d="M11.317 49.355 A27 27 0 1 1 52.683 49.355"/>
+    <path class="tier" d="M18.977 42.927 A17 17 0 1 1 45.023 42.927"/>
+    <circle cx="32" cy="32" r="6" fill="#CC3A1C"/>
   </g>
-  <text x="56" y="108" fill="#111111" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="34" font-weight="300">Every label names the next decision</text>
-  <text x="56" y="140" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="15">A GitHub issue carries one lifecycle label. The factory changes it as evidence becomes available.</text>
-  <line x1="56" y1="164" x2="1144" y2="164" stroke="#D9D9D9"/>
+  <text class="ink" x="40" y="120" font-size="34" font-weight="300">Seven labels track every issue</text>
+  <text class="muted" x="40" y="150" font-size="17">An issue carries one lifecycle label. The factory moves it as the work advances.</text>
+  <path class="rule" d="M40 174H1160"/>
 
-  <!-- Main path connectors -->
-  <g fill="none" stroke="#767676" stroke-width="2">
-    <path d="M248 279 H284"/><path d="M276 273 L284 279 L276 285"/>
-    <path d="M464 279 H500"/><path d="M492 273 L500 279 L492 285"/>
-    <path d="M680 279 H716"/><path d="M708 273 L716 279 L708 285"/>
-    <path d="M896 279 H932"/><path d="M924 273 L932 279 L924 285"/>
+  <!-- Main path -->
+  <g class="box" transform="translate(40 200)">
+    <rect class="card" width="208" height="184" rx="12"/>
+    <path class="c-draft" d="M.69 8A12 12 0 0 1 12 0H196A12 12 0 0 1 207.31 8Z"/>
+    <g class="box"><rect class="p-draft" x="14" y="24" width="121" height="30" rx="15"/><text class="mono t-draft" x="28" y="44">adlc::draft</text></g>
+    <text class="ink h" x="14" y="90">Not yet signed</text>
+    <text class="muted b" x="14" y="118">The requester reads</text>
+    <text class="muted b" x="14" y="141">the intent. Pickup</text>
+    <text class="muted b" x="14" y="164">ignores the issue.</text>
   </g>
-
-  <!-- Draft -->
-  <g transform="translate(56 206)">
-    <rect width="192" height="146" rx="12" fill="#FFFFFF" stroke="#D9D9D9"/>
-    <rect width="192" height="8" rx="4" fill="#868686"/>
-    <rect x="20" y="25" width="104" height="28" rx="14" fill="#EEEEEE"/>
-    <circle cx="36" cy="39" r="5" fill="#868686"/>
-    <text x="50" y="44" fill="#111111" font-family="'IBM Plex Sans Mono', monospace" font-size="12">adlc::draft</text>
-    <text x="20" y="82" fill="#111111" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="18" font-weight="600">Awaiting signature</text>
-    <text x="20" y="108" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">Requester reads the issue.</text>
-    <text x="20" y="128" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">Pickup ignores it.</text>
+  <path class="flow" d="M251 292H265M259 286l6 6-6 6"/>
+  <g class="box" transform="translate(268 200)">
+    <rect class="card" width="208" height="184" rx="12"/>
+    <path class="c-ready" d="M.69 8A12 12 0 0 1 12 0H196A12 12 0 0 1 207.31 8Z"/>
+    <g class="box"><rect class="p-ready" x="14" y="24" width="121" height="30" rx="15"/><text class="mono t-ready" x="28" y="44">adlc::ready</text></g>
+    <text class="ink h" x="14" y="90">Signed, queued</text>
+    <text class="muted b" x="14" y="118">The requester signed.</text>
+    <text class="muted b" x="14" y="141">Pickup takes the</text>
+    <text class="muted b" x="14" y="164">oldest issue first.</text>
   </g>
-
-  <!-- Ready -->
-  <g transform="translate(272 206)">
-    <rect width="192" height="146" rx="12" fill="#FFFFFF" stroke="#D9D9D9"/>
-    <rect width="192" height="8" rx="4" fill="#1F75CB"/>
-    <rect x="20" y="25" width="104" height="28" rx="14" fill="#E8F2FC"/>
-    <circle cx="36" cy="39" r="5" fill="#1F75CB"/>
-    <text x="50" y="44" fill="#174F88" font-family="'IBM Plex Sans Mono', monospace" font-size="12">adlc::ready</text>
-    <text x="20" y="82" fill="#111111" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="18" font-weight="600">Requester has signed</text>
-    <text x="20" y="108" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">Pickup can take the issue.</text>
-    <text x="20" y="128" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">Oldest ready issue goes first.</text>
+  <path class="flow" d="M479 292H493M487 286l6 6-6 6"/>
+  <g class="box" transform="translate(496 200)">
+    <rect class="card" width="208" height="184" rx="12"/>
+    <path class="c-prog" d="M.69 8A12 12 0 0 1 12 0H196A12 12 0 0 1 207.31 8Z"/>
+    <g class="box"><rect class="p-prog" x="14" y="24" width="171" height="30" rx="15"/><text class="mono t-prog" x="28" y="44">adlc::in-progress</text></g>
+    <text class="ink h" x="14" y="90">Factory at work</text>
+    <text class="muted b" x="14" y="118">Agents run the stages</text>
+    <text class="muted b" x="14" y="141">on one branch and</text>
+    <text class="muted b" x="14" y="164">commit the evidence.</text>
   </g>
-
-  <!-- In progress -->
-  <g transform="translate(488 206)">
-    <rect width="192" height="146" rx="12" fill="#FFFFFF" stroke="#D9D9D9"/>
-    <rect width="192" height="8" rx="4" fill="#E9BE74"/>
-    <rect x="20" y="25" width="136" height="28" rx="14" fill="#FFF4DF"/>
-    <circle cx="36" cy="39" r="5" fill="#B9780B"/>
-    <text x="50" y="44" fill="#704800" font-family="'IBM Plex Sans Mono', monospace" font-size="12">adlc::in-progress</text>
-    <text x="20" y="82" fill="#111111" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="18" font-weight="600">Factory is working</text>
-    <text x="20" y="108" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">Agents build on one branch.</text>
-    <text x="20" y="128" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">Stages commit their evidence.</text>
+  <path class="flow" d="M707 292H721M715 286l6 6-6 6"/>
+  <g class="box" transform="translate(724 200)">
+    <rect class="card" width="208" height="184" rx="12"/>
+    <path class="c-rev" d="M.69 8A12 12 0 0 1 12 0H196A12 12 0 0 1 207.31 8Z"/>
+    <g class="box"><rect class="p-rev" x="14" y="24" width="154" height="30" rx="15"/><text class="mono t-rev" x="28" y="44">adlc::in-review</text></g>
+    <text class="ink h" x="14" y="90">Needs approval</text>
+    <text class="muted b" x="14" y="118">The pull request is</text>
+    <text class="muted b" x="14" y="141">open. A person</text>
+    <text class="muted b" x="14" y="164">merges or closes it.</text>
   </g>
-
-  <!-- In review -->
-  <g transform="translate(704 206)">
-    <rect width="192" height="146" rx="12" fill="#FFFFFF" stroke="#6699CC" stroke-width="2"/>
-    <rect width="192" height="8" rx="4" fill="#6699CC"/>
-    <rect x="20" y="25" width="120" height="28" rx="14" fill="#EBF2FA"/>
-    <circle cx="36" cy="39" r="5" fill="#406F9E"/>
-    <text x="50" y="44" fill="#31587E" font-family="'IBM Plex Sans Mono', monospace" font-size="12">adlc::in-review</text>
-    <text x="20" y="82" fill="#111111" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="18" font-weight="600">PR awaits a person</text>
-    <text x="20" y="108" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">Exact-head checks are ready.</text>
-    <text x="20" y="128" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">Human merges or closes.</text>
+  <path class="flow" d="M935 292H949M943 286l6 6-6 6"/>
+  <g class="box" transform="translate(952 200)">
+    <rect class="card" width="208" height="184" rx="12"/>
+    <path class="c-done" d="M.69 8A12 12 0 0 1 12 0H196A12 12 0 0 1 207.31 8Z"/>
+    <g class="box"><rect class="p-done" x="14" y="24" width="112" height="30" rx="15"/><text class="mono t-done" x="28" y="44">adlc::done</text></g>
+    <text class="ink h" x="14" y="90">Merged, closed</text>
+    <text class="muted b" x="14" y="118">Close-out closes the</text>
+    <text class="muted b" x="14" y="141">issue. The ledger</text>
+    <text class="muted b" x="14" y="164">keeps the record.</text>
   </g>
 
-  <!-- Done -->
-  <g transform="translate(920 206)">
-    <rect width="192" height="146" rx="12" fill="#FFFFFF" stroke="#D9D9D9"/>
-    <rect width="192" height="8" rx="4" fill="#108548"/>
-    <rect x="20" y="25" width="96" height="28" rx="14" fill="#E5F5ED"/>
-    <circle cx="36" cy="39" r="5" fill="#108548"/>
-    <text x="50" y="44" fill="#0A6235" font-family="'IBM Plex Sans Mono', monospace" font-size="12">adlc::done</text>
-    <text x="20" y="82" fill="#111111" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="18" font-weight="600">Change is merged</text>
-    <text x="20" y="108" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">Close-out closes the issue.</text>
-    <text x="20" y="128" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">The ledger remains traceable.</text>
+  <!-- Stages that run while the issue is in progress -->
+  <text class="muted k" x="310" y="412">STAGES, IN ORDER</text>
+  <path class="flow" d="M600 384V422"/>
+  <rect class="band" x="310" y="422" width="580" height="52" rx="12"/>
+  <g class="box"><rect class="chip" x="326" y="435" width="62" height="26" rx="13"/><text class="mono t-prog" x="357" y="453" text-anchor="middle">specs</text></g>
+  <path class="flow" d="M396 443l5 5-5 5"/>
+  <g class="box"><rect class="chip" x="408" y="435" width="54" height="26" rx="13"/><text class="mono t-prog" x="435" y="453" text-anchor="middle">plan</text></g>
+  <path class="flow" d="M470 443l5 5-5 5"/>
+  <g class="box"><rect class="chip" x="482" y="435" width="71" height="26" rx="13"/><text class="mono t-prog" x="517.5" y="453" text-anchor="middle">review</text></g>
+  <path class="flow" d="M561 443l5 5-5 5"/>
+  <g class="box"><rect class="chip" x="573" y="435" width="62" height="26" rx="13"/><text class="mono t-prog" x="604" y="453" text-anchor="middle">build</text></g>
+  <path class="flow" d="M643 443l5 5-5 5"/>
+  <g class="box"><rect class="chip" x="655" y="435" width="54" height="26" rx="13"/><text class="mono t-prog" x="682" y="453" text-anchor="middle">test</text></g>
+  <path class="flow" d="M717 443l5 5-5 5"/>
+  <g class="box"><rect class="chip" x="729" y="435" width="88" height="26" rx="13"/><text class="mono t-prog" x="773" y="453" text-anchor="middle">evidence</text></g>
+  <path class="flow" d="M825 443l5 5-5 5"/>
+  <g class="box"><rect class="chip" x="837" y="435" width="37" height="26" rx="13"/><text class="mono t-prog" x="855.5" y="453" text-anchor="middle">pr</text></g>
+
+  <!-- Exceptions -->
+  <text class="muted k" x="40" y="512">EXCEPTIONS</text>
+  <path class="a-blk" d="M290 384V534M284 526l6 8 6-8"/>
+  <text class="muted s" x="280" y="512" text-anchor="end">intent fails lint</text>
+  <path class="a-blk" d="M450 474V534M444 526l6 8 6-8"/>
+  <text class="muted s" x="460" y="512">a stage fails</text>
+  <path class="a-rej" d="M910 384V534M904 526l6 8 6-8"/>
+  <text class="muted s" x="920" y="512">closed unmerged</text>
+
+  <g class="box" transform="translate(40 536)">
+    <rect class="card" width="550" height="228" rx="12"/>
+    <path class="c-blk" d="M.69 8A12 12 0 0 1 12 0H538A12 12 0 0 1 549.31 8Z"/>
+    <g class="box"><rect class="p-blk" x="20" y="24" width="138" height="30" rx="15"/><text class="mono t-blk" x="34" y="44">adlc::blocked</text></g>
+    <text class="ink h" x="20" y="90">Needs a correction</text>
+    <text class="muted b" x="20" y="118">The issue comment names what failed.</text>
+    <text class="ink b" x="20" y="162">Re-run the stages</text>
+    <path class="flow" d="M214 157H240M234 151l6 6-6 6"/>
+    <g class="box"><rect class="p-prog" x="250" y="142" width="171" height="30" rx="15"/><text class="mono t-prog" x="264" y="162">adlc::in-progress</text></g>
+    <text class="ink b" x="20" y="200">Fix the intent, sign again</text>
+    <path class="flow" d="M214 195H240M234 189l6 6-6 6"/>
+    <g class="box"><rect class="p-ready" x="250" y="180" width="121" height="30" rx="15"/><text class="mono t-ready" x="264" y="200">adlc::ready</text></g>
+  </g>
+  <g class="box" transform="translate(610 536)">
+    <rect class="card" width="550" height="228" rx="12"/>
+    <path class="c-rej" d="M.69 8A12 12 0 0 1 12 0H538A12 12 0 0 1 549.31 8Z"/>
+    <g class="box"><rect class="p-rej" x="20" y="24" width="146" height="30" rx="15"/><text class="mono t-rej" x="34" y="44">adlc::rejected</text></g>
+    <text class="ink h" x="20" y="90">Closed without merge</text>
+    <text class="muted b" x="20" y="118">Close-out copies the approver's reason to the issue.</text>
+    <text class="ink b" x="20" y="162">Fix the intent, sign again</text>
+    <path class="flow" d="M214 157H240M234 151l6 6-6 6"/>
+    <g class="box"><rect class="p-ready" x="250" y="142" width="121" height="30" rx="15"/><text class="mono t-ready" x="264" y="162">adlc::ready</text></g>
+    <text class="muted b" x="20" y="200">The new run uses a fresh branch.</text>
   </g>
 
-  <!-- Exception rail -->
-  <text x="56" y="405" fill="#5C5C5C" font-family="'IBM Plex Sans Condensed', Arial, sans-serif" font-size="12" font-weight="600" letter-spacing="1.8">EXCEPTION PATHS</text>
-  <path d="M584 352 V426 H366" fill="none" stroke="#CC338B" stroke-width="2" stroke-dasharray="6 5"/>
-  <path d="M374 420 L366 426 L374 432" fill="none" stroke="#CC338B" stroke-width="2"/>
-  <path d="M800 352 V426 H870" fill="none" stroke="#DD2B0E" stroke-width="2"/>
-  <path d="M862 420 L870 426 L862 432" fill="none" stroke="#DD2B0E" stroke-width="2"/>
-
-  <!-- Blocked -->
-  <g transform="translate(164 442)">
-    <rect width="392" height="132" rx="12" fill="#FFFFFF" stroke="#CC338B"/>
-    <rect width="10" height="132" rx="5" fill="#CC338B"/>
-    <rect x="32" y="22" width="116" height="28" rx="14" fill="#FBEAF5"/>
-    <circle cx="48" cy="36" r="5" fill="#CC338B"/>
-    <text x="62" y="41" fill="#892261" font-family="'IBM Plex Sans Mono', monospace" font-size="12">adlc::blocked</text>
-    <text x="32" y="78" fill="#111111" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="18" font-weight="600">A stage needs correction</text>
-    <text x="32" y="104" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">The issue comment names the failure. Fix it, then apply ready again.</text>
-  </g>
-
-  <!-- Rejected -->
-  <g transform="translate(644 442)">
-    <rect width="392" height="132" rx="12" fill="#FFFFFF" stroke="#DD2B0E"/>
-    <rect width="10" height="132" rx="5" fill="#DD2B0E"/>
-    <rect x="32" y="22" width="124" height="28" rx="14" fill="#FCEBE8"/>
-    <circle cx="48" cy="36" r="5" fill="#DD2B0E"/>
-    <text x="62" y="41" fill="#9A1D0C" font-family="'IBM Plex Sans Mono', monospace" font-size="12">adlc::rejected</text>
-    <text x="32" y="78" fill="#111111" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="18" font-weight="600">The PR closed unmerged</text>
-    <text x="32" y="104" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="13">Close-out records the approver's reason on the issue.</text>
-  </g>
-
-  <text x="56" y="622" fill="#5C5C5C" font-family="'IBM Plex Sans', Arial, sans-serif" font-size="12">Label colours match the factory configuration in adlc.toml and factory/config.py.</text>
+  <text class="muted" x="40" y="796" font-size="13">Label colours are set in factory/config.py.</text>
 </svg>
