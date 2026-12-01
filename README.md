@@ -5,14 +5,7 @@ requester's interview becomes a signed GitHub issue; GitHub Actions then runs sp
 planning, review, build, tests, evidence, and pull-request creation. BMad agents do the stage work,
 while deterministic gates, JUnit reports, ledgers, and screenshots provide the evidence.
 
-```text
-Requester ─▶ intent.md ─▶ GitHub issue (adlc::draft) ─▶ requester adds adlc::ready
-                                                            │
-pickup ─▶ specs ─▶ plan ─▶ review ─▶ build ─▶ test ─▶ evidence ─▶ pr
-  │                                                                  │
-  └── branch adlc/<issue>-<slug>, committed stage artefacts ─────────┘
-                                                        human merges or closes
-```
+![GitHub issue lifecycle labels from draft through ready, in progress, review, done, blocked, and rejected](assets/adlc-workflow.svg)
 
 People decide at two points: the requester signs the issue intent, and an approver reviews the pull
 request. Everything between those points is unattended and reports progress on the issue.
